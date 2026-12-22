@@ -157,7 +157,7 @@ jobs:
           VERSION_NAME: ${{ needs.changes.outputs.version-name }}
         run: |
           tag="v$VERSION_NAME"
-          apk="release-assets/Memoize-$VERSION_NAME.apk"
+          apk="release-assets/MemoizeEx-$VERSION_NAME.apk"
           manifest="release-assets/release.json"
           sums="release-assets/SHA256SUMS"
           feed="release-assets/appcast.xml"
@@ -174,7 +174,7 @@ jobs:
               fi
             else
               gh release create "$release_tag" "$@" --target "$GITHUB_SHA" \
-                --title "Memoize $VERSION_NAME" --notes "Build from $GITHUB_SHA." --latest="$latest"
+                --title "MemoizeEx $VERSION_NAME" --notes "Build from $GITHUB_SHA." --latest="$latest"
             fi
           }
 

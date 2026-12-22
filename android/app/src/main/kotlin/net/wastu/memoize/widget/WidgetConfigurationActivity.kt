@@ -85,7 +85,7 @@ class WidgetConfigurationActivity : ComponentActivity() {
                     ready = true
                 } catch (canceled: CancellationException) { throw canceled
                 } catch (_: Exception) {
-                    error = "Could not load widget settings."
+                    error = "无法加载小组件设置。"
                 } finally { loading = false }
             }
         }
@@ -93,21 +93,21 @@ class WidgetConfigurationActivity : ComponentActivity() {
         setContent {
             MemoizeTheme {
                 Scaffold(topBar = {
-                    TopAppBar(title = { Text("Notes widget") }, navigationIcon = {
-                        IconAction(R.drawable.ic_back, "Cancel widget setup", action = { finish() })
+                    TopAppBar(title = { Text("笔记小组件") }, navigationIcon = {
+                        IconAction(R.drawable.ic_back, "取消小组件配置", action = { finish() })
                     })
                 }) { padding ->
                     Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding), contentAlignment = Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = 600.dp).fillMaxSize().padding(horizontal = 16.dp)) {
-                        Text("Choose a tag", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(vertical = 16.dp))
+                        Text("选择标签", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(vertical = 16.dp))
                         if (loading) Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
                         } else if (!ready) Column(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.Center) {
                             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                            TextButton(onClick = { load() }) { Text("Retry") }
+                            TextButton(onClick = { load() }) { Text("重试") }
                         } else LazyColumn(Modifier.weight(1f).selectableGroup()) {
                             item {
-                                TagChoice("All notes", selectedTag == null) { selectedTag = null }
+                                TagChoice("全部笔记", selectedTag == null) { selectedTag = null }
                             }
                             items(tags, key = { it }) { tag ->
                                 TagChoice("#$tag", selectedTag == tag) { selectedTag = tag }
@@ -116,7 +116,7 @@ class WidgetConfigurationActivity : ComponentActivity() {
                         if (ready) error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 8.dp)) }
                         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { finish() }) { Text("Cancel") }
+                            TextButton(onClick = { finish() }) { Text("取消") }
                             Button(enabled = ready && !loading && !saving, onClick = {
                                 saving = true
                                 lifecycleScope.launch {
@@ -129,10 +129,10 @@ class WidgetConfigurationActivity : ComponentActivity() {
                                     } catch (canceled: CancellationException) { throw canceled
                                     } catch (_: Exception) {
                                         saving = false
-                                        error = "Could not update this widget. Try saving again."
+                                        error = "无法更新小组件，请重试保存。"
                                     }
                                 }
-                            }) { Text(if (saving) "Saving…" else "Save") }
+                            }) { Text(if (saving) "保存中…" else "保存") }
                         }
                     }
                     }

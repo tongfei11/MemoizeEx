@@ -394,4 +394,69 @@ class NoteRepositoryTest {
             context.deleteDatabase(database)
         }
     }
+
+    @Test
+    fun spacesPersistFilterAndInheritAcrossNotes() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val database = "spaces-${UUID.randomUUID()}.db"
+        val notes = NoteRepository.open(context, "space-account", database)
+        try {
+            val s1 = NoteSpace("spaces/alpha", "Alpha", "Team alpha", "🚀", "ADMIN")
+            val s2 = NoteSpace("spaces/beta", "Beta", "", "📝", "USER")
+            notes.replaceSpaces(listOf(s1, s2))
+            assertEquals(listOf("Alpha", "Beta"), notes.spaces().map { it.title })
+
+            val n1 = notes.create("n1", space = s1.name)
+            notes.saveEdit(n1.id, EditSnapshot("Alpha note"))
+            val n2 = notes.create("n2")
+            notes.saveEdit(n2.id, EditSnapshot("Personal note"))
+
+            assertEquals(listOf("n2", "n1"), notes.search(NoteFilter()).map { it.note.id })
+            assertEquals(listOf("n1"), notes.search(NoteFilter(space = SpaceFilter.Space(s1.name))).map { it.note.id })
+            assertEquals(listOf("n2"), notes.search(NoteFilter(space = SpaceFilter.Unassigned)).map { it.note.id })
+
+            notes.setSpace("n1", s2.name)
+            assertEquals(s2.name, notes.get("n1")!!.space)
+            notes.setVisibility("n1", NoteVisibility.SPACE)
+            notes.setSpace("n1", null)
+            assertNull(notes.get("n1")!!.space)
+            assertEquals(NoteVisibility.PRIVATE, notes.get("n1")!!.visibility)
+        } finally {
+            notes.close()
+            context.deleteDatabase(database)
+        }
+    }
+
+    @Test
+    fun recoveryRetentionDefaultsToThreeAndEmptyNotesDiscardWithoutRecovery() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val database = "recovery-limit-${UUID.randomUUID()}.db"
+        var tick = 1_000L
+        val notes = NoteRepository.open(context, "limit-account", database, clock = { tick += 100L; tick })
+        try {
+            NoteRepository.saveRecoveryLimit(context, NoteRepository.DEFAULT_RECOVERY_LIMIT)
+            val empty = notes.create("empty-note")
+            notes.markDeleted(empty.id)
+            assertNull(notes.get(empty.id))
+            assertTrue(notes.recovery(empty.id).isEmpty())
+
+            val note = notes.create("kept-note")
+            notes.saveEdit(note.id, EditSnapshot("v1"))
+            repeat(5) { idx ->
+                val snap = notes.get(note.id)!!.snapshot().copy(content = "snap-$idx")
+                notes.preserve(note.id, snap, "Revision $idx")
+            }
+            val retained = notes.recovery(note.id)
+            assertEquals(3, retained.size)
+            assertEquals(listOf("snap-4", "snap-3", "snap-2"), retained.map { it.snapshot.content })
+
+            notes.pruneRecoveries(1)
+            assertEquals(1, notes.recovery(note.id).size)
+            assertEquals("snap-4", notes.recovery(note.id).single().snapshot.content)
+        } finally {
+            NoteRepository.saveRecoveryLimit(context, NoteRepository.DEFAULT_RECOVERY_LIMIT)
+            notes.close()
+            context.deleteDatabase(database)
+        }
+    }
 }

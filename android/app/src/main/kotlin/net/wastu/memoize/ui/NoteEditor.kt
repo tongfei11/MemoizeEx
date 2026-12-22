@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
@@ -103,8 +104,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -134,7 +144,10 @@ import net.wastu.memoize.data.EditSnapshot
 import net.wastu.memoize.data.LiteralSearch
 import net.wastu.memoize.data.Note
 import net.wastu.memoize.data.NoteRepository
+import net.wastu.memoize.data.NoteSpace
 import net.wastu.memoize.data.NoteState
+import net.wastu.memoize.data.TextMatch
+import net.wastu.memoize.sync.LinkTitleFetcher
 
 private data class ObservedNote(val account: String, val id: String, val note: Note?)
 
@@ -157,7 +170,7 @@ fun NoteEditor(graph: AppGraph, notes: NoteRepository, id: String, query: String
     LaunchedEffect(missing, current) {
         if (missing && current == null) {
             onClose()
-            graph.scope.launch { snackbar.showSnackbar("This note is unavailable in the active account") }
+            graph.scope.launch { snackbar.showSnackbar("当前账号下无法打开此笔记") }
         }
     }
     if (current == null) {
@@ -216,8 +229,18 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
     var menu by remember { mutableStateOf(false) }
     var history by rememberSaveable(note.id) { mutableStateOf(false) }
     var attachmentChoice by remember { mutableStateOf(false) }
+    var spacePickerOpen by remember { mutableStateOf(false) }
+    val spaces by remember(notes) { notes.observeSpaces() }.collectAsStateWithLifecycle(emptyList())
+    val currentSpace = remember(spaces, note.space) { note.space?.let { name -> spaces.firstOrNull { it.name == name } } }
+    val spaceTitle = remember(note.space, currentSpace) {
+        note.space?.let { raw -> currentSpace?.title ?: raw.removePrefix("spaces/") }
+    }
     var leaving by remember { mutableStateOf(false) }
     var finalized by remember { mutableStateOf(false) }
+    val attemptedUrls = remember(sessionKey) { mutableSetOf<String>() }
+    var activeLinkTap by remember { mutableStateOf<LinkTapInfo?>(null) }
+    var editingLink by remember { mutableStateOf<LinkHit?>(null) }
+    var rootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     // Plain holder: publishing a new styling window must restyle the native view, not recompose the screen.
     val display = remember { arrayOf(DisplayStyles(state.text, query, emptyList())) }
     fun snapshot() = state.snapshot()
@@ -275,6 +298,25 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
     LaunchedEffect(focus) {
         if (focus) state.focus()
     }
+    LaunchedEffect(state, sessionKey) {
+        snapshotFlow { Triple(state.text, state.composition == null && state.commandReady, leaving) }
+            .mapLatest { (text, ready, isLeaving) ->
+                if (!ready || isLeaving) return@mapLatest null
+                val candidate = findBareLinks(text).firstOrNull { it.url !in attemptedUrls } ?: return@mapLatest null
+                delay(if (focus) 850L else 250L)
+                if (state.text != text || state.composition != null || !state.commandReady || leaving) return@mapLatest null
+                attemptedUrls += candidate.url
+                val title = LinkTitleFetcher.fetch(candidate.url) ?: return@mapLatest null
+                candidate.url to title
+            }
+            .collect { resolved ->
+                val (url, title) = resolved ?: return@collect
+                if (leaving || !state.commandReady || state.composition != null) return@collect
+                val hit = findBareLinks(state.text).firstOrNull { it.url == url } ?: return@collect
+                val replacement = formatMarkdownLink(title, hit.url)
+                state.edit(linkReplacementEdit(state.selection, hit.range, replacement))
+            }
+    }
     val finishSnapshot by rememberUpdatedState<() -> EditSnapshot?>({
         if (finalized) null else snapshot().takeUnless { missing && it.content == note.content }
     })
@@ -285,12 +327,14 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
             }
         }
     }
-    LaunchedEffect(missing) {
-        if (missing && snapshot().content == note.content) {
+    LaunchedEffect(missing, leaving, finalized) {
+        if (missing && !leaving && !finalized && snapshot().content == note.content) {
             finalized = true
             state.hideKeyboard()
             leave()
-            graph.scope.launch { snackbar.showSnackbar("This note was removed. Its recovery version is available in Settings.") }
+            if (!note.isBlankDraft && note.content.isNotBlank()) {
+                graph.scope.launch { snackbar.showSnackbar("此笔记已被移除，可在“恢复版本”中找回。") }
+            }
         }
     }
     val close: () -> Unit = {
@@ -301,14 +345,17 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                     val currentSnapshot = snapshot()
                     if (!missing || currentSnapshot.content != note.content) {
                         val saved = session.flush(currentSnapshot, state.characterEpoch)
-                        notes.discardBlankDraft(saved.id)
+                        if (saved.id !in graph.importingNotes.value) {
+                            finalized = true
+                            notes.discardBlankDraft(saved.id)
+                        }
                     }
                     state.hideKeyboard()
                     finalized = true
                     leave()
                 } catch (exception: Exception) {
                     if (exception is kotlinx.coroutines.CancellationException) throw exception
-                    snackbar.showSnackbar(exception.message ?: "Unable to save. Your text is still here.")
+                    snackbar.showSnackbar(exception.message ?: "无法保存，你的文字仍保留在页面中。")
                 } finally { leaving = false }
             }
         }
@@ -317,11 +364,11 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
 
     val import: (android.net.Uri?) -> Unit = { uri ->
         if (uri != null) {
-            attachments.start(graph.scope, "Copying file…", { exception ->
-                snackbar.showSnackbar(exception.message ?: "Unable to attach this file. Select it again.")
+            attachments.start(graph.scope, "正在复制文件…", { exception ->
+                snackbar.showSnackbar(exception.message ?: "无法添加此文件，请重新选择。")
             }) {
                 val saved = session.flush(snapshot(), state.characterEpoch)
-                requireNotNull(graph.attachments) { "Attachments are unavailable" }.import(notes, saved.id, uri)
+                requireNotNull(graph.attachments) { "附件功能不可用" }.import(notes, saved.id, uri)
             }
         }
     }
@@ -371,6 +418,7 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
         val styles = display[0]
         if (styles.input === state.text && styles.query == query) state.style(styles, palette)
     }
+    Box(Modifier.fillMaxSize().onGloballyPositioned { rootCoords = it }) {
     Scaffold(modifier = Modifier.fillMaxSize().imePadding(), topBar = {
         TopAppBar(
             title = {
@@ -378,6 +426,34 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (spaces.isNotEmpty() || spaceTitle != null) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (spaceTitle != null) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.clickable { spacePickerOpen = true }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            ) {
+                                if (spaceTitle != null) {
+                                    SpaceGlyph(
+                                        icon = currentSpace?.icon.orEmpty(),
+                                        size = 13.dp,
+                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Text(
+                                    text = spaceTitle ?: "无空间",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (spaceTitle != null) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                     if (note.pinned) {
                         Surface(
                             shape = CircleShape,
@@ -386,10 +462,10 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                                 scope.launch {
                                     try {
                                         val updated = notes.togglePinned(note.id)
-                                        snackbar.showSnackbar(if (updated.pinned) "Pinned to top" else "Unpinned")
+                                        snackbar.showSnackbar(if (updated.pinned) "已置顶" else "已取消置顶")
                                     } catch (e: Exception) {
                                         if (e is CancellationException) throw e
-                                        snackbar.showSnackbar(e.message ?: "Unable to update pin")
+                                        snackbar.showSnackbar(e.message ?: "无法更新置顶状态")
                                     }
                                 }
                             }
@@ -400,13 +476,13 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_pin),
-                                    contentDescription = "Pinned note",
+                                    contentDescription = "已置顶",
                                     tint = MaterialTheme.colorScheme.onSecondaryContainer,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    "Pinned",
+                                    "置顶",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
@@ -425,13 +501,13 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_public),
-                                    contentDescription = "Public note",
+                                    contentDescription = "公开笔记",
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    "Public",
+                                    "公开",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
@@ -444,9 +520,17 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                 containerColor = MaterialTheme.colorScheme.surface,
                 scrolledContainerColor = MaterialTheme.colorScheme.surface
             ),
-            navigationIcon = { IconAction(R.drawable.ic_back, "Back to notes", !leaving, close) },
+            navigationIcon = { IconAction(R.drawable.ic_back, "返回笔记列表", !leaving, close) },
             actions = {
-                IconAction(R.drawable.ic_more, "Note options") { menu = true }
+                val inputMode = LocalInputModeManager.current.inputMode
+                val historyButtonModifier = Modifier.focusProperties { canFocus = inputMode == InputMode.Keyboard }
+                IconButton(onClick = state::undo, enabled = !leaving && state.canUndo, modifier = historyButtonModifier) {
+                    AppIcon(R.drawable.ic_undo, "撤销")
+                }
+                IconButton(onClick = state::redo, enabled = !leaving && state.canRedo, modifier = historyButtonModifier) {
+                    AppIcon(R.drawable.ic_redo, "重做")
+                }
+                IconAction(R.drawable.ic_more, "笔记选项") { menu = true }
                 DropdownMenu(
                     expanded = menu,
                     onDismissRequest = { menu = false },
@@ -457,7 +541,7 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                     DropdownMenuItem(
                         text = {
                             Text(
-                                if (saveStatus.saving) "Saving…" else "Saved • ${timestamp(note.updatedAt)}",
+                                if (saveStatus.saving) "正在保存…" else "已保存 • ${timestamp(note.updatedAt)}",
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                         },
@@ -481,23 +565,36 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     DropdownMenuItem(
-                        text = { Text(if (note.pinned) "Unpin note" else "Pin to top") },
+                        text = { Text(if (note.pinned) "取消置顶" else "置顶笔记") },
                         leadingIcon = { AppIcon(if (note.pinned) R.drawable.ic_pin_off else R.drawable.ic_pin) },
                         onClick = {
                             menu = false
                             scope.launch {
                                 try {
                                     val updated = notes.togglePinned(note.id)
-                                    snackbar.showSnackbar(if (updated.pinned) "Pinned to top" else "Unpinned")
+                                    snackbar.showSnackbar(if (updated.pinned) "已置顶" else "已取消置顶")
                                 } catch (e: Exception) {
                                     if (e is CancellationException) throw e
-                                    snackbar.showSnackbar(e.message ?: "Unable to update pin")
+                                    snackbar.showSnackbar(e.message ?: "无法更新置顶状态")
                                 }
                             }
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Share note") },
+                        text = {
+                            Text(if (spaceTitle != null) "所属空间：$spaceTitle" else "所属空间：无")
+                        },
+                        leadingIcon = {
+                            if (spaceTitle != null) SpaceGlyph(currentSpace?.icon.orEmpty(), size = 20.dp)
+                            else AppIcon(R.drawable.ic_space_inbox)
+                        },
+                        onClick = {
+                            menu = false
+                            spacePickerOpen = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("分享与可见性") },
                         leadingIcon = { AppIcon(R.drawable.ic_share) },
                         onClick = {
                             menu = false
@@ -505,7 +602,7 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text(if (note.state == NoteState.NORMAL) "Archive" else "Unarchive") },
+                        text = { Text(if (note.state == NoteState.NORMAL) "归档" else "取消归档") },
                         leadingIcon = { AppIcon(R.drawable.ic_archive) },
                         onClick = {
                             menu = false
@@ -518,19 +615,19 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                                     leave()
                                 } catch (exception: Exception) {
                                     if (exception is kotlinx.coroutines.CancellationException) throw exception
-                                    snackbar.showSnackbar(exception.message ?: "Unable to change note state")
+                                    snackbar.showSnackbar(exception.message ?: "无法更新笔记状态")
                                 } finally { leaving = false }
                             }
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Recovery versions") },
+                        text = { Text("恢复版本") },
                         leadingIcon = { AppIcon(R.drawable.ic_history) },
                         onClick = { menu = false; history = true }
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     DropdownMenuItem(
-                        text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                        text = { Text("删除", color = MaterialTheme.colorScheme.error) },
                         leadingIcon = { AppIcon(R.drawable.ic_delete, tint = MaterialTheme.colorScheme.error) },
                         onClick = {
                             menu = false
@@ -538,13 +635,19 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                             graph.scope.launch {
                                 try {
                                     val saved = session.flush(snapshot(), state.characterEpoch)
-                                    val deadline = notes.markDeleted(saved.id)
-                                    finalized = true
-                                    state.hideKeyboard(); leave()
-                                    showUndoUntil(snackbar, "Note deleted", deadline, onUndo = { notes.undoDelete(saved.id) })
+                                    if (saved.isBlankDraft) {
+                                        finalized = true
+                                        notes.discardBlankDraft(saved.id)
+                                        state.hideKeyboard(); leave()
+                                    } else {
+                                        val deadline = notes.markDeleted(saved.id)
+                                        finalized = true
+                                        state.hideKeyboard(); leave()
+                                        showUndoUntil(snackbar, "已删除笔记", deadline, onUndo = { notes.undoDelete(saved.id) })
+                                    }
                                 } catch (exception: Exception) {
                                     if (exception is kotlinx.coroutines.CancellationException) throw exception
-                                    snackbar.showSnackbar(exception.message ?: "Unable to delete this note")
+                                    snackbar.showSnackbar(exception.message ?: "无法删除此笔记")
                                 } finally { leaving = false }
                             }
                         }
@@ -555,8 +658,12 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
     }, snackbarHost = { SnackbarHost(snackbar) }) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
-            NativeSourceField(state, enabled = !leaving,
-                modifier = Modifier.weight(1f).fillMaxWidth())
+            NativeSourceField(
+                state = state,
+                enabled = !leaving,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                onLinkClick = { activeLinkTap = it },
+            )
             note.location?.let { loc ->
                 EditorLocationChip(
                     location = loc,
@@ -573,35 +680,40 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                             try {
                                 val saved = session.flush(snapshot(), state.characterEpoch)
                                 notes.setLocation(saved.id, null)
-                                snackbar.showSnackbar("Location removed")
+                                snackbar.showSnackbar("已移除位置")
                             } catch (e: Exception) {
                                 if (e is CancellationException) throw e
-                                snackbar.showSnackbar(e.message ?: "Unable to remove location")
+                                snackbar.showSnackbar(e.message ?: "无法移除位置")
                             }
                         }
                     }
                 )
             }
             var previewImage by remember { mutableStateOf<NoteAttachment?>(null) }
+            val importingLabel by remember(note.id) {
+                graph.importingNotes.map { it[note.id] }
+            }.collectAsStateWithLifecycle(null)
+            val transferBusy = attachments.busy || importingLabel != null
+            val transferLabel = attachments.label ?: importingLabel
             EditorAttachmentStrip(
                 attachments = note.attachments,
                 repository = notes,
                 server = serverConfig.server,
-                busy = attachments.busy,
+                busy = transferBusy,
                 onOpen = { attachment ->
                     if (attachment.isImage) {
                         previewImage = attachment
                     } else {
-                        attachments.start(graph.scope, "Opening ${attachment.filename}…", { exception ->
-                            snackbar.showSnackbar(exception.message ?: "Unable to open this file. Try again.")
+                        attachments.start(graph.scope, "正在打开 ${attachment.filename}…", { exception ->
+                            snackbar.showSnackbar(exception.message ?: "无法打开此文件，请重试。")
                         }) {
-                            requireNotNull(graph.attachments) { "Attachments are unavailable" }.open(context, notes, attachment)
+                            requireNotNull(graph.attachments) { "附件功能不可用" }.open(context, notes, attachment)
                         }
                     }
                 },
                 onRemove = { attachment ->
-                    attachments.start(graph.scope, "Removing file…", { exception ->
-                        snackbar.showSnackbar(exception.message ?: "Unable to remove this file. Try again.")
+                    attachments.start(graph.scope, "正在移除文件…", { exception ->
+                        snackbar.showSnackbar(exception.message ?: "无法移除此文件，请重试。")
                     }) {
                         val saved = session.flush(snapshot(), state.characterEpoch)
                         val current = saved.attachments.firstOrNull { it.id == attachment.id }
@@ -610,17 +722,17 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                                     ((attachment.localPath != null && it.localPath == attachment.localPath) ||
                                         (attachment.remoteName != null && it.remoteName == attachment.remoteName))
                             }
-                            ?: error("This file is no longer attached to the note.")
+                            ?: error("此文件已不再附加于该笔记。")
                         notes.removeAttachment(saved.id, current.id)
                         val deadline = notes.attachmentCleanup().firstOrNull { it.noteId == saved.id && it.attachment.id == current.id }?.deleteAfter
                         graph.scope.launch {
                             try {
-                                if (deadline == null) snackbar.showSnackbar("Attachment removed. Recovery versions are available in Settings.")
-                                else showUndoUntil(snackbar, "Attachment removed", deadline,
+                                if (deadline == null) snackbar.showSnackbar("已移除附件，原始文件可在“恢复版本”找回。")
+                                else showUndoUntil(snackbar, "已移除附件", deadline,
                                     onUndo = { notes.undoRemoveAttachment(saved.id, current.id) },
-                                    expiredMessage = "Undo expired. The file remains available in Recovery versions.")
+                                    expiredMessage = "撤销已超时，文件仍可在“恢复版本”中找回。")
                             } catch (error: CancellationException) { throw error }
-                            catch (_: Exception) { snackbar.showSnackbar("Unable to restore this file. Its original remains available in Recovery versions.") }
+                            catch (_: Exception) { snackbar.showSnackbar("无法恢复此文件，原始文件仍保留在“恢复版本”中。") }
                         }
                     }
                 }
@@ -634,21 +746,23 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
             saveStatus.error?.let { message ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
                     Text(message, Modifier.weight(1f), color = colors.error)
-                    TextButton(onClick = { scope.launch { runCatching { session.flush(snapshot(), state.characterEpoch) } } }) { Text("Retry save") }
+                    TextButton(onClick = { scope.launch { runCatching { session.flush(snapshot(), state.characterEpoch) } } }) { Text("重试保存") }
                 }
             }
             note.error?.let { message ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
                     Text(message, Modifier.weight(1f), color = colors.error, maxLines = 3)
-                    TextButton(onClick = { history = true }) { Text("Recover") }
+                    TextButton(onClick = { history = true }) { Text("恢复") }
                 }
             }
-            if (attachments.busy) {
+            if (transferBusy) {
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(attachments.label.orEmpty(), Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                    Text(transferLabel.orEmpty(), Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
                         style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
-                    TextButton(onClick = attachments::cancel, modifier = Modifier.semantics { contentDescription = "Cancel file operation" }) { Text("Cancel") }
+                    if (attachments.busy) {
+                        TextButton(onClick = attachments::cancel, modifier = Modifier.semantics { contentDescription = "取消文件操作" }) { Text("取消") }
+                    }
                 }
             }
             // Scaffold's imePadding owns the keyboard inset. This row shares the resized
@@ -657,24 +771,18 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
             // the controls; Scaffold still owns any space needed by a docked IME.
             if (WindowInsets.isImeVisible) {
                 EditorFormattingBar(state, enabled = !leaving,
-                    canAttach = graph.attachments != null && !attachments.busy,
+                    canAttach = graph.attachments != null && !transferBusy,
                     onAttach = { state.hideKeyboard(); attachmentChoice = true })
             } else Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Surface(shape = CircleShape, color = colors.surfaceContainerHigh) {
-                    Row(Modifier.padding(horizontal = 4.dp)) {
-                        IconAction(R.drawable.ic_undo, "Undo edit", !leaving && state.canUndo) { state.undo() }
-                        IconAction(R.drawable.ic_redo, "Redo edit", !leaving && state.canRedo) { state.redo() }
-                    }
-                }
                 Spacer(Modifier.weight(1f))
-                FilledTonalButton(enabled = graph.attachments != null && !attachments.busy && !leaving, onClick = {
+                FilledTonalButton(enabled = graph.attachments != null && !transferBusy && !leaving, onClick = {
                     state.hideKeyboard()
                     attachmentChoice = true
                 }, shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Attach" }) {
+                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "添加附件" }) {
                     AppIcon(R.drawable.ic_attach)
-                    Text("Attach", Modifier.padding(start = 8.dp))
+                    Text("添加附件", Modifier.padding(start = 8.dp))
                 }
             }
         }
@@ -697,10 +805,31 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
                     try {
                         val saved = session.flush(snapshot(), state.characterEpoch)
                         notes.setLocation(saved.id, loc)
-                        snackbar.showSnackbar("Location attached")
+                        snackbar.showSnackbar("已添加位置")
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        snackbar.showSnackbar(e.message ?: "Unable to attach location")
+                        snackbar.showSnackbar(e.message ?: "无法添加位置")
+                    }
+                }
+            }
+        )
+    }
+    if (spacePickerOpen) {
+        SpacePickerSheet(
+            spaces = spaces,
+            selectedSpace = note.space,
+            onDismiss = { spacePickerOpen = false },
+            onSelect = { targetSpace ->
+                spacePickerOpen = false
+                scope.launch {
+                    try {
+                        val saved = session.flush(snapshot(), state.characterEpoch)
+                        notes.setSpace(saved.id, targetSpace)
+                        val title = targetSpace?.let { name -> spaces.firstOrNull { it.name == name }?.title ?: name.removePrefix("spaces/") }
+                        snackbar.showSnackbar(if (title != null) "已移入空间「$title」" else "已移出空间")
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        snackbar.showSnackbar(e.message ?: "无法切换所属空间")
                     }
                 }
             }
@@ -715,41 +844,176 @@ private fun EditorContent(graph: AppGraph, notes: NoteRepository, note: Note, mi
             } else null
         }
         PublicShareSheet(
-            isPublic = note.visibility == NoteVisibility.PUBLIC,
+            visibility = note.visibility,
+            inSpace = note.space != null,
             publicUrl = publicUrl,
             onDismiss = { sharePublicModal = false },
-            onToggle = { enable ->
-                val next = if (enable) NoteVisibility.PUBLIC else NoteVisibility.PRIVATE
+            onSelectVisibility = { next ->
                 scope.launch {
                     try {
                         val saved = session.flush(snapshot(), state.characterEpoch)
                         notes.setVisibility(saved.id, next)
                         graph.connection?.sync(force = true)
-                        snackbar.showSnackbar(if (next == NoteVisibility.PUBLIC) "Shared to public" else "Set to private")
+                        val label = when (next) {
+                            NoteVisibility.PUBLIC -> "已设为公开可见"
+                            NoteVisibility.SPACE -> "已设为仅空间成员可见"
+                            NoteVisibility.PROTECTED -> "已设为登录后可见"
+                            NoteVisibility.PRIVATE -> "已设为仅自己可见"
+                        }
+                        snackbar.showSnackbar(label)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        snackbar.showSnackbar(e.message ?: "Unable to update visibility")
+                        snackbar.showSnackbar(e.message ?: "无法更新可见性")
                     }
                 }
             }
         )
     }
     if (history) RecoveryBrowser(notes, noteId = note.id, onDismiss = { history = false }, onRestore = { recovery ->
-        check(state.commandReady) { "Finish the current input before restoring this version." }
+        check(state.commandReady) { "请先完成当前输入再恢复版本。" }
         leaving = true
         try {
             session.flush(snapshot(), state.characterEpoch)
             val restored = notes.restoreRecovery(recovery.noteId, recovery.id)
             if (restored.id == note.id) {
                 check(state.replace(restored.content, TextRange(restored.selectionStart.coerceAtMost(restored.content.length),
-                    restored.selectionEnd.coerceAtMost(restored.content.length)))) { "Unable to replace the active input yet." }
+                    restored.selectionEnd.coerceAtMost(restored.content.length)))) { "当前尚无法替换编辑器内容。" }
                 session.acceptRemote(restored, state.characterEpoch)
                 state.observedContent = restored.content
             } else onReplace(restored.id)
             history = false
-            scope.launch { snackbar.showSnackbar("Version restored") }
+            scope.launch { snackbar.showSnackbar("已恢复该版本") }
         } finally { leaving = false }
     })
+    activeLinkTap?.let { tap ->
+        val rootOffset = rootCoords?.positionInWindow() ?: Offset.Zero
+        val anchorX = (tap.windowX - rootOffset.x).roundToInt().coerceAtLeast(0)
+        val anchorY = (tap.windowY - rootOffset.y).roundToInt().coerceAtLeast(0)
+        Box(Modifier.offset { IntOffset(anchorX, anchorY) }.size(0.dp)) {
+            LinkActionMenu(
+                expanded = true,
+                onDismiss = { activeLinkTap = null },
+                onEdit = { editingLink = tap.hit },
+                onRefreshTitle = {
+                    val target = tap.hit
+                    scope.launch {
+                        val title = LinkTitleFetcher.fetch(target.url)
+                        if (title != null) {
+                            val currentText = state.text
+                            val range = currentLinkRange(currentText, target)
+                            if (range != null) {
+                                state.edit(linkReplacementEdit(state.selection, range, formatMarkdownLink(title, target.url)))
+                                snackbar.showSnackbar("已更新链接标题")
+                            }
+                        } else {
+                            snackbar.showSnackbar("未能获取网页标题")
+                        }
+                    }
+                },
+                onOpenBrowser = { openUrlInBrowser(context, tap.hit.url) },
+            )
+        }
+    }
+    editingLink?.let { target ->
+        LinkEditDialog(
+            initialTitle = target.title.orEmpty(),
+            initialUrl = target.url,
+            onDismiss = { editingLink = null },
+            onSave = { newTitle, newUrl ->
+                editingLink = null
+                val cleanUrl = normalizeLinkUrl(newUrl)
+                if (newTitle.isBlank()) attemptedUrls += cleanUrl
+                val replacement = formatMarkdownLink(newTitle, cleanUrl)
+                val range = currentLinkRange(state.text, target)
+                if (range != null) {
+                    state.edit(linkReplacementEdit(state.selection, range, replacement))
+                }
+            },
+        )
+    }
+    }
+}
+
+private fun currentLinkRange(source: String, target: LinkHit): TextMatch? {
+    if (target.range.end <= source.length && target.range.start >= 0) {
+        val candidate = parseLinkHit(source.substring(target.range.start, target.range.end), target.range)
+        if (candidate.url == target.url) return target.range
+    }
+    val bare = findBareLinks(source).firstOrNull { it.url == target.url }
+    if (bare != null) return bare.range
+    val idx = source.indexOf(target.url)
+    return if (idx >= 0) {
+        val lineStart = source.lastIndexOf('\n', idx).let { if (it < 0) 0 else it + 1 }
+        val lineEnd = source.indexOf('\n', idx).let { if (it < 0) source.length else it }
+        val line = source.substring(lineStart, lineEnd)
+        val styles = windowStyles(line, "", 0, line.length)
+        findLinkHitAt(styles, idx - lineStart)?.let { TextMatch(lineStart + it.range.start, lineStart + it.range.end) }
+    } else null
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SpacePickerSheet(
+    spaces: List<NoteSpace>,
+    selectedSpace: String?,
+    onDismiss: () -> Unit,
+    onSelect: (String?) -> Unit,
+) {
+    val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
+    val scope = rememberCoroutineScope()
+    var choosing by remember { mutableStateOf(false) }
+    fun choose(spaceName: String?) {
+        if (choosing) return
+        choosing = true
+        scope.launch { sheet.hide(); onDismiss(); onSelect(spaceName) }
+    }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
+            Text("选择所属空间", Modifier.padding(bottom = 16.dp), style = MaterialTheme.typography.headlineSmall)
+            val total = 1 + spaces.size
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
+            ) {
+                item(key = "space-none") {
+                    SegmentedListItem(
+                        onClick = { choose(null) },
+                        enabled = !choosing,
+                        shapes = ListItemDefaults.segmentedShapes(index = 0, count = total),
+                        colors = ListItemDefaults.segmentedColors(
+                            containerColor = if (selectedSpace == null) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer
+                        ),
+                        leadingContent = { AppIcon(R.drawable.ic_space_inbox) },
+                        trailingContent = { if (selectedSpace == null) AppIcon(R.drawable.ic_check, "已选择") },
+                        supportingContent = { Text("仅保留为个人笔记，不归属于任何空间", style = MaterialTheme.typography.bodySmall) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("无空间（移出空间）")
+                    }
+                }
+                items(spaces.size, key = { idx -> spaces[idx].name }) { index ->
+                    val space = spaces[index]
+                    val isSelected = selectedSpace == space.name
+                    SegmentedListItem(
+                        onClick = { choose(space.name) },
+                        enabled = !choosing,
+                        shapes = ListItemDefaults.segmentedShapes(index = index + 1, count = total),
+                        colors = ListItemDefaults.segmentedColors(
+                            containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer
+                        ),
+                        leadingContent = { SpaceGlyph(space.icon, size = 22.dp) },
+                        trailingContent = { if (isSelected) AppIcon(R.drawable.ic_check, "已选择") },
+                        supportingContent = space.description.takeIf { it.isNotBlank() }?.let { desc ->
+                            { Text(desc, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall) }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(space.title)
+                    }
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -770,17 +1034,17 @@ private fun AttachmentChoiceSheet(
     }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
-            Text("Attach to note", Modifier.padding(bottom = 20.dp), style = MaterialTheme.typography.headlineSmall)
+            Text("添加到笔记", Modifier.padding(bottom = 20.dp), style = MaterialTheme.typography.headlineSmall)
             Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
                 SegmentedListItem(onClick = { choose(onPhoto) }, enabled = !choosing,
                     shapes = ListItemDefaults.segmentedShapes(index = 0, count = 3),
-                    leadingContent = { AppIcon(R.drawable.ic_image) }, modifier = Modifier.fillMaxWidth()) { Text("Photo or video") }
+                    leadingContent = { AppIcon(R.drawable.ic_image) }, modifier = Modifier.fillMaxWidth()) { Text("图片或视频") }
                 SegmentedListItem(onClick = { choose(onFile) }, enabled = !choosing,
                     shapes = ListItemDefaults.segmentedShapes(index = 1, count = 3),
-                    leadingContent = { AppIcon(R.drawable.ic_file) }, modifier = Modifier.fillMaxWidth()) { Text("Document or file") }
+                    leadingContent = { AppIcon(R.drawable.ic_file) }, modifier = Modifier.fillMaxWidth()) { Text("文档或文件") }
                 SegmentedListItem(onClick = { choose(onLocation) }, enabled = !choosing,
                     shapes = ListItemDefaults.segmentedShapes(index = 2, count = 3),
-                    leadingContent = { AppIcon(R.drawable.ic_location) }, modifier = Modifier.fillMaxWidth()) { Text("Location") }
+                    leadingContent = { AppIcon(R.drawable.ic_location) }, modifier = Modifier.fillMaxWidth()) { Text("位置") }
             }
         }
     }
@@ -798,13 +1062,13 @@ private fun LocationEditDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Attach location") },
+        title = { Text("添加位置") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Place name or label") },
+                    label = { Text("地点名称或备注") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -812,14 +1076,14 @@ private fun LocationEditDialog(
                     OutlinedTextField(
                         value = latText,
                         onValueChange = { latText = it },
-                        label = { Text("Latitude") },
+                        label = { Text("纬度") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
                     OutlinedTextField(
                         value = lngText,
                         onValueChange = { lngText = it },
-                        label = { Text("Longitude") },
+                        label = { Text("经度") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -836,12 +1100,12 @@ private fun LocationEditDialog(
                 },
                 enabled = name.isNotBlank() || (latText.toDoubleOrNull() != null && lngText.toDoubleOrNull() != null)
             ) {
-                Text("Attach")
+                Text("添加")
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("取消")
             }
         }
     )
@@ -869,7 +1133,7 @@ private fun EditorLocationChip(
                     .clickable { onOpen(location) }
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    AppIcon(R.drawable.ic_location, "Location")
+                    AppIcon(R.drawable.ic_location, "位置")
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = location.placeholder,
@@ -881,7 +1145,7 @@ private fun EditorLocationChip(
                 }
             }
             IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
-                AppIcon(R.drawable.ic_close, "Remove location")
+                AppIcon(R.drawable.ic_close, "移除位置")
             }
         }
     }
@@ -890,15 +1154,17 @@ private fun EditorLocationChip(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PublicShareSheet(
-    isPublic: Boolean,
+    visibility: NoteVisibility,
+    inSpace: Boolean,
     publicUrl: String?,
     onDismiss: () -> Unit,
-    onToggle: (Boolean) -> Unit,
+    onSelectVisibility: (NoteVisibility) -> Unit,
 ) {
     val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     val context = LocalContext.current
     val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
     var copied by remember { mutableStateOf(false) }
+    val isPublic = visibility == NoteVisibility.PUBLIC
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -911,12 +1177,34 @@ private fun PublicShareSheet(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp)
-                .padding(bottom = 36.dp)
+                .padding(bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                "Share note",
+                "分享与可见性",
                 style = MaterialTheme.typography.titleLarge
             )
+
+            if (inSpace) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    AppIcon(R.drawable.ic_filter)
+                    Spacer(Modifier.width(16.dp))
+                    Text(
+                        "仅空间成员可见",
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = visibility == NoteVisibility.SPACE,
+                        onCheckedChange = { enable ->
+                            onSelectVisibility(if (enable) NoteVisibility.SPACE else NoteVisibility.PRIVATE)
+                        }
+                    )
+                }
+            }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -925,13 +1213,15 @@ private fun PublicShareSheet(
                 AppIcon(R.drawable.ic_public)
                 Spacer(Modifier.width(16.dp))
                 Text(
-                    "Public link",
+                    "公开链接",
                     style = MaterialTheme.typography.bodyLarge,
                     modifier = Modifier.weight(1f)
                 )
                 Switch(
                     checked = isPublic,
-                    onCheckedChange = onToggle
+                    onCheckedChange = { enable ->
+                        onSelectVisibility(if (enable) NoteVisibility.PUBLIC else NoteVisibility.PRIVATE)
+                    }
                 )
             }
 
@@ -948,7 +1238,7 @@ private fun PublicShareSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    clipboard?.setPrimaryClip(ClipData.newPlainText("note link", publicUrl))
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("笔记链接", publicUrl))
                                     copied = true
                                 }
                         ) {
@@ -965,7 +1255,7 @@ private fun PublicShareSheet(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (copied) "Copied!" else "Copy",
+                                    if (copied) "已复制" else "复制",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -978,11 +1268,11 @@ private fun PublicShareSheet(
                                     putExtra(Intent.EXTRA_TEXT, publicUrl)
                                     type = "text/plain"
                                 }
-                                context.startActivity(Intent.createChooser(sendIntent, "Share link"))
+                                context.startActivity(Intent.createChooser(sendIntent, "分享链接"))
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Share via…")
+                            Text("分享链接…")
                         }
                     }
                 }

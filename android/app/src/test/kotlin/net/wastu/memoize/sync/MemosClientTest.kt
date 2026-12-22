@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit
 import java.nio.file.Files
 import net.wastu.memoize.data.MemoSnapshot
 import net.wastu.memoize.data.NoteAttachment
+import net.wastu.memoize.data.NoteVisibility
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -132,14 +133,117 @@ class MemosClientTest {
     }
 
     @Test
-    fun productionSetupRequiresHttpsAndEquivalentOriginsShareOneNamespace() {
+    fun httpAndHttpsOriginsNormalizeAndEquivalentOriginsShareOneNamespace() {
         assertEquals("https://example.com/memos", MemosClient.normalizedServer(" HTTPS://Example.com:443/memos/?token=ignored#fragment ").toASCIIString())
+        assertEquals("http://192.168.1.100:5230", MemosClient.normalizedServer(" http://192.168.1.100:5230/ ").toASCIIString())
         val one = MemosClient.normalizedServer("https://example.com")
         val equivalent = MemosClient.normalizedServer("https://EXAMPLE.com:443/")
         assertEquals(MemosClient.accountNamespace(one, "users/a"), MemosClient.accountNamespace(equivalent, "users/a"))
         assertFalse(MemosClient.accountNamespace(one, "users/a") == MemosClient.accountNamespace(one, "users/b"))
-        for (url in listOf("http://127.0.0.1:8081", "http://example.com", "https://user:password@example.com", "https://example.com/../other")) {
-            assertTrue("Invalid production origin: $url", runCatching { MemosClient.normalizedServer(url) }.isFailure)
+        val httpOne = MemosClient.normalizedServer("http://192.168.1.100:80")
+        val httpEquivalent = MemosClient.normalizedServer("http://192.168.1.100/")
+        assertEquals(MemosClient.accountNamespace(httpOne, "users/a"), MemosClient.accountNamespace(httpEquivalent, "users/a"))
+        for (url in listOf("ftp://example.com", "https://user:password@example.com", "https://example.com/../other")) {
+            assertTrue("Invalid origin: $url", runCatching { MemosClient.normalizedServer(url) }.isFailure)
+        }
+    }
+
+    @Test
+    fun spacesEndpointsListCreateUpdateAndRoundTripMemoSpace() = runTest {
+        withServer { server ->
+            val requests = CopyOnWriteArrayList<String>()
+            server.currentApi().createContext("/api/spaces") { exchange ->
+                when (exchange.requestMethod) {
+                    "GET" -> {
+                        val params = query(exchange)
+                        requests += "LIST:${params["pageToken"]}"
+                        val second = params["pageToken"] == "p2"
+                        val spaceObj = JSONObject()
+                            .put("name", if (second) "spaces/space-2" else "spaces/space-1")
+                            .put("title", if (second) "Design" else "Engineering")
+                            .put("description", "Shared notes")
+                            .put("icon", JSONObject().put("emoji", if (second) "🎨" else "🚀"))
+                            .put("currentUserRole", "ADMIN")
+                        exchange.respond(
+                            200,
+                            JSONObject().put("spaces", JSONArray().put(spaceObj))
+                                .put("nextPageToken", if (second) "" else "p2")
+                        )
+                    }
+                    "POST" -> {
+                        val body = JSONObject(exchange.requestBody.readBytes().toString(StandardCharsets.UTF_8))
+                        requests += "CREATE:${body.getString("title")}"
+                        exchange.respond(
+                            200,
+                            JSONObject()
+                                .put("name", "spaces/new-space")
+                                .put("title", body.getString("title"))
+                                .put("description", body.optString("description"))
+                                .put("icon", body.optJSONObject("icon") ?: JSONObject())
+                                .put("currentUserRole", "ADMIN")
+                        )
+                    }
+                    else -> exchange.respond(405, JSONObject())
+                }
+            }
+            server.createContext("/api/spaces/new-space") { exchange ->
+                val body = JSONObject(exchange.requestBody.readBytes().toString(StandardCharsets.UTF_8))
+                requests += "PATCH:${query(exchange)["updateMask"]}:${body.getString("title")}"
+                exchange.respond(
+                    200,
+                    JSONObject()
+                        .put("name", "spaces/new-space")
+                        .put("title", body.getString("title"))
+                        .put("description", body.optString("description"))
+                        .put("icon", body.optJSONObject("icon") ?: JSONObject())
+                        .put("currentUserRole", "ADMIN")
+                )
+            }
+            server.createContext("/api/memos") { exchange ->
+                val body = JSONObject(exchange.requestBody.readBytes().toString(StandardCharsets.UTF_8))
+                requests += "MEMO_CREATE:${body.optString("space")}:${body.optString("visibility")}"
+                exchange.respond(
+                    200,
+                    memo("m1", false)
+                        .put("space", body.optString("space"))
+                        .put("visibility", body.optString("visibility", "PRIVATE"))
+                )
+            }
+            server.createContext("/api/memos/m1") { exchange ->
+                val body = JSONObject(exchange.requestBody.readBytes().toString(StandardCharsets.UTF_8))
+                val mask = query(exchange)["updateMask"].orEmpty()
+                requests += "MEMO_PATCH:$mask:${body.isNull("space")}"
+                exchange.respond(
+                    200,
+                    memo("m1", false).apply {
+                        if (!body.isNull("space")) put("space", body.optString("space"))
+                    }
+                )
+            }
+            server.start()
+            val client = MemosClient(url(server), "synthetic-token", "users/synthetic", true, pageSize = 1)
+            val listed = client.listSpaces()
+            assertEquals(2, listed.size)
+            assertEquals("🚀", listed[0].icon)
+            assertEquals("ADMIN", listed[0].currentUserRole)
+            val created = client.createSpace("Projects", "Work items", "📁")
+            assertEquals("spaces/new-space", created.name)
+            assertEquals("📁", created.icon)
+            val updated = client.updateSpace(created.name, "Renamed", "Updated", "✨")
+            assertEquals("Renamed", updated.title)
+            val baseMemo = MemoSnapshot(
+                content = "Space memo",
+                createdAt = 1_800_000_000_000,
+                updatedAt = 1_800_000_000_000,
+                visibility = NoteVisibility.SPACE,
+                space = "spaces/new-space",
+            )
+            val createdMemo = client.create("m1", baseMemo)
+            assertEquals("spaces/new-space", createdMemo.space)
+            assertEquals(NoteVisibility.SPACE, createdMemo.visibility)
+            val movedOut = client.update(createdMemo.copy(space = null, visibility = NoteVisibility.PRIVATE), createdMemo)
+            assertEquals(null, movedOut.space)
+            assertTrue(requests.any { it.startsWith("MEMO_PATCH:") && it.contains("space") && it.endsWith(":true") })
         }
     }
 
@@ -249,6 +353,44 @@ class MemosClientTest {
                 } finally { release.countDown(); job.cancel() }
             }
         } finally { release.countDown(); directory.deleteRecursively() }
+    }
+
+    @Test
+    fun listsUserMemoViewsFromApi() = runTest {
+        withServer { server ->
+            server.currentApi()
+            server.createContext("/api/users/synthetic/views") { exchange ->
+                exchange.respond(
+                    200,
+                    JSONObject().put(
+                        "memoViews",
+                        org.json.JSONArray()
+                            .put(
+                                JSONObject()
+                                    .put("name", "users/synthetic/views/todo")
+                                    .put("title", "待办事项")
+                                    .put("filter", "has_incomplete_tasks")
+                                    .put("icon", JSONObject().put("lucide", "check-check"))
+                            )
+                            .put(
+                                JSONObject()
+                                    .put("name", "users/synthetic/views/pinned")
+                                    .put("title", "置顶笔记")
+                                    .put("filter", "pinned == true")
+                                    .put("icon", JSONObject().put("emoji", "📌"))
+                            )
+                    )
+                )
+            }
+            server.start()
+            val client = MemosClient(url(server), "synthetic-secret", user = "users/synthetic", allowLoopbackForTests = true)
+            val views = client.listViews()
+            assertEquals(2, views.size)
+            assertEquals("待办事项", views[0].title)
+            assertEquals("has_incomplete_tasks", views[0].filter)
+            assertEquals("check-check", views[0].icon)
+            assertEquals("📌", views[1].icon)
+        }
     }
 
     private suspend fun withServer(block: suspend (HttpServer) -> Unit) {

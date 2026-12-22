@@ -8,7 +8,9 @@ import kotlinx.coroutines.withContext
 import net.wastu.memoize.data.MemoSnapshot
 import net.wastu.memoize.data.NoteAttachment
 import net.wastu.memoize.data.NoteLocation
+import net.wastu.memoize.data.NoteSpace
 import net.wastu.memoize.data.NoteState
+import net.wastu.memoize.data.NoteView
 import net.wastu.memoize.data.NoteVisibility
 import org.json.JSONArray
 import org.json.JSONException
@@ -43,22 +45,22 @@ class MemosClient(
     server: String,
     private val token: String,
     val user: String = "",
-    private val allowLoopbackForTests: Boolean = false,
+    @Suppress("UNUSED_PARAMETER") private val allowLoopbackForTests: Boolean = false,
     private val pageSize: Int = 100,
 ) : MemosApi {
     val server: URI = normalizedServer(server, allowLoopbackForTests)
 
     init {
-        require(token.isNotBlank() && token.none { it == '\r' || it == '\n' }) { "Enter an access token." }
+        require(token.isNotBlank() && token.none { it == '\r' || it == '\n' }) { "请输入访问令牌。" }
         require(pageSize in 1..500)
     }
 
     suspend fun authenticate(): String = json("auth/me").getJSONObject("user").getString("name").also {
-        require(it.startsWith("users/") && it.length > 6) { "The server returned an invalid account." }
+        require(it.startsWith("users/") && it.length > 6) { "服务器返回的账号信息无效。" }
     }
 
     override suspend fun list(): List<MemoSnapshot> {
-        require(user.isNotBlank()) { "Connect an account before syncing." }
+        require(user.isNotBlank()) { "请先在设置中连接 Memos 账号后再同步。" }
         val result = linkedMapOf<String, MemoSnapshot>()
         for (state in NoteState.entries) {
             var pageToken = ""
@@ -77,7 +79,7 @@ class MemosClient(
                 }
                 pageToken = page.optString("nextPageToken")
                 if (pageToken.isNotEmpty() && !seen.add(pageToken)) {
-                    throw IOException("The server repeated a page. Sync will retry safely.")
+                    throw IOException("服务器返回了重复的分页标记，同步已安全停止。")
                 }
             } while (pageToken.isNotEmpty())
         }
@@ -85,11 +87,102 @@ class MemosClient(
         return result.values.toList()
     }
 
+    override suspend fun listSpaces(): List<NoteSpace> {
+        if (apiPrefix() == LEGACY_PREFIX) return emptyList()
+        val result = linkedMapOf<String, NoteSpace>()
+        var pageToken = ""
+        val seen = mutableSetOf<String>()
+        try {
+            do {
+                currentCoroutineContext().ensureActive()
+                val query = buildMap {
+                    put("pageSize", pageSize.toString())
+                    if (pageToken.isNotEmpty()) put("pageToken", pageToken)
+                }
+                val page = json("spaces", query = query)
+                val spaces = page.optJSONArray("spaces") ?: JSONArray()
+                for (index in 0 until spaces.length()) {
+                    val item = space(spaces.getJSONObject(index))
+                    result[item.name] = item
+                }
+                pageToken = page.optString("nextPageToken")
+                if (pageToken.isNotEmpty() && !seen.add(pageToken)) {
+                    throw IOException("服务器返回了重复的分页标记，同步已安全停止。")
+                }
+            } while (pageToken.isNotEmpty())
+        } catch (error: MemosApiException) {
+            if (error.status == 404 || error.status == 405 || error.status == 501) return emptyList()
+            throw error
+        }
+        return result.values.toList()
+    }
+
+    override suspend fun listViews(): List<NoteView> {
+        if (apiPrefix() == LEGACY_PREFIX || user.isBlank()) return emptyList()
+        val userSegment = user.removePrefix("users/")
+        if (userSegment.isBlank() || userSegment == "." || userSegment == ".." ||
+            userSegment.any { it == '/' || it == '?' || it == '#' }
+        ) {
+            return emptyList()
+        }
+        return try {
+            val response = json("users/$userSegment/views")
+            val array = response.optJSONArray("memoViews") ?: response.optJSONArray("views") ?: JSONArray()
+            buildList {
+                for (index in 0 until array.length()) {
+                    val obj = array.getJSONObject(index)
+                    val title = obj.optString("title").trim()
+                    val filterExpr = obj.optString("filter").trim()
+                    val name = obj.optString("name").ifBlank { "$user/views/$index" }
+                    if (title.isNotEmpty() || filterExpr.isNotEmpty()) {
+                        add(
+                            NoteView(
+                                name = name,
+                                title = title.ifBlank { filterExpr },
+                                filter = filterExpr,
+                                icon = parseIcon(obj),
+                                sortOrder = index,
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (error: MemosApiException) {
+            if (error.status == 404 || error.status == 405 || error.status == 501) emptyList() else throw error
+        }
+    }
+
+    override suspend fun createSpace(title: String, description: String, icon: String): NoteSpace {
+        val trimmedTitle = title.trim()
+        require(trimmedTitle.isNotEmpty()) { "请输入空间名称。" }
+        val body = JSONObject().put("title", trimmedTitle)
+        if (description.isNotBlank()) body.put("description", description.trim())
+        iconPayload(icon)?.let { body.put("icon", it) }
+        return space(json("spaces", "POST", body = body))
+    }
+
+    override suspend fun updateSpace(name: String, title: String, description: String, icon: String): NoteSpace {
+        val trimmedTitle = title.trim()
+        require(trimmedTitle.isNotEmpty()) { "请输入空间名称。" }
+        val body = JSONObject()
+            .put("title", trimmedTitle)
+            .put("description", description.trim())
+            .put("icon", iconPayload(icon) ?: JSONObject.NULL)
+        return space(
+            json(
+                "spaces/${resourceId(name, "spaces")}",
+                "PATCH",
+                mapOf("updateMask" to "title,description,icon"),
+                body,
+            )
+        )
+    }
+
     override suspend fun get(id: String): MemoSnapshot? = notFound { memo(json("memos/${resourceId(id, "memos")}")) }
 
     override suspend fun create(id: String, snapshot: MemoSnapshot): MemoSnapshot {
         val created = memo(json("memos", "POST", mapOf("memoId" to resourceId(id, "memos")), memoBody(snapshot).apply {
-            put("visibility", "PRIVATE")
+            put("visibility", snapshot.visibility.name)
             put("createTime", Instant.ofEpochMilli(snapshot.createdAt).toString())
         }))
         // Memos creates NORMAL rows. An explicit offline archive needs a separate masked update.
@@ -106,6 +199,10 @@ class MemosClient(
         }
         if (base == null || base.pinned != snapshot.pinned) {
             body.put("pinned", snapshot.pinned); mask += "pinned"
+        }
+        if (base == null || base.space != snapshot.space) {
+            body.put("space", snapshot.space ?: JSONObject.NULL)
+            mask += "space"
         }
         if (base == null || base.location != snapshot.location) {
             if (snapshot.location != null) {
@@ -128,11 +225,11 @@ class MemosClient(
         notFound { attachment(json("attachments/${resourceId(id, "attachments")}")) }
 
     override suspend fun upload(attachment: NoteAttachment, file: File): NoteAttachment {
-        require(file.isFile) { "The original file is unavailable." }
+        require(file.isFile) { "原始文件不可用。" }
         if (attachment.remoteName != null) {
             getAttachment(attachment.id)?.let { existing ->
                 if (existing.filename != attachment.filename || existing.mimeType != attachment.mimeType || existing.size != file.length()) {
-                    throw IOException("A different server file already has this attachment identity. The local original is preserved.")
+                    throw IOException("服务器上已存在同标识但内容不同的文件，本地原始文件已保留。")
                 }
                 return existing.copy(localPath = attachment.localPath)
             }
@@ -145,7 +242,7 @@ class MemosClient(
         if (size == 0L) opening.put("finishWrite", true)
         var response = json("attachments:upload", "POST", body = opening)
         response.optJSONObject("attachment")?.let { return attachment(it).copy(localPath = attachment.localPath) }
-        val uploadId = response.optString("uploadId").ifBlank { throw IOException("The server did not start the upload.") }
+        val uploadId = response.optString("uploadId").ifBlank { throw IOException("服务器未开启文件上传。") }
         val chunkSize = response.optInt("maxChunkSize", 1_048_576).coerceIn(1, 1_048_576)
         withContext(Dispatchers.IO) {
             file.inputStream().use { input ->
@@ -154,7 +251,7 @@ class MemosClient(
                 while (offset < size) {
                     currentCoroutineContext().ensureActive()
                     val count = input.read(buffer, 0, minOf(buffer.size.toLong(), size - offset).toInt())
-                    if (count <= 0) throw IOException("The original file ended before the upload completed.")
+                    if (count <= 0) throw IOException("上传完成前原始文件读取中断。")
                     val bytes = if (count == buffer.size) buffer else buffer.copyOf(count)
                     response = json("attachments:upload", "POST", body = JSONObject()
                         .put("uploadId", uploadId).put("writeOffset", offset.toString())
@@ -164,7 +261,7 @@ class MemosClient(
             }
         }
         return (response.optJSONObject("attachment")?.let(::attachment) ?: getAttachment(attachment.id)
-            ?: throw IOException("The server did not confirm the completed upload.")).copy(localPath = attachment.localPath)
+            ?: throw IOException("服务器未确认文件上传完成。")).copy(localPath = attachment.localPath)
     }
 
     override suspend fun download(attachment: NoteAttachment, destination: File) = withContext<Unit>(Dispatchers.IO) {
@@ -190,7 +287,7 @@ class MemosClient(
                         output.fd.sync()
                     }
                 }
-                if (expected != null && expected != total) throw IOException("The file download was incomplete. Retry to download it again.")
+                if (expected != null && expected != total) throw IOException("文件下载不完整，请重试。")
                 context.ensureActive()
                 Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             }
@@ -202,6 +299,7 @@ class MemosClient(
     private fun memoBody(snapshot: MemoSnapshot): JSONObject = JSONObject().put("content", snapshot.content)
         .put("pinned", snapshot.pinned)
         .apply {
+            snapshot.space?.takeIf { it.isNotBlank() }?.let { put("space", it) }
             snapshot.location?.let { loc ->
                 put("location", JSONObject()
                     .put("placeholder", loc.placeholder)
@@ -232,7 +330,38 @@ class MemosClient(
             (0 until files.length()).map { attachment(files.getJSONObject(it)) },
             pinned = value.optBoolean("pinned", false),
             location = loc,
+            space = value.optString("space").takeIf { it.isNotBlank() },
         )
+    }
+
+    private fun space(value: JSONObject): NoteSpace {
+        val id = resourceId(value.getString("name"), "spaces")
+        return NoteSpace(
+            name = "spaces/$id",
+            title = value.optString("title").ifBlank { id },
+            description = value.optString("description"),
+            icon = parseIcon(value),
+            currentUserRole = value.optString("currentUserRole"),
+        )
+    }
+
+    private fun parseIcon(value: JSONObject): String {
+        val iconObj = value.optJSONObject("icon")
+        return when {
+            iconObj != null -> iconObj.optString("emoji").ifBlank { iconObj.optString("lucide") }
+            else -> value.optString("icon")
+        }.trim()
+    }
+
+    private fun iconPayload(raw: String): JSONObject? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val normalized = trimmed.removePrefix("lucide:").lowercase()
+        return if (normalized.matches(Regex("[a-z0-9-]+"))) {
+            JSONObject().put("lucide", normalized)
+        } else {
+            JSONObject().put("emoji", trimmed)
+        }
     }
 
     private fun attachment(value: JSONObject): NoteAttachment {
@@ -271,12 +400,12 @@ class MemosClient(
                         context.ensureActive()
                         val count = input.read(buffer)
                         if (count < 0) break
-                        if (bytes.size() + count > 64 * 1_048_576) throw IOException("The server response is too large. Sync stopped safely.")
+                        if (bytes.size() + count > 64 * 1_048_576) throw IOException("服务器响应过大，同步已安全停止。")
                         bytes.write(buffer, 0, count)
                     }
                 }
                 try { JSONObject(bytes.toString(StandardCharsets.UTF_8).ifBlank { "{}" }) }
-                catch (_: JSONException) { throw IOException("Memos returned an invalid response. Sync stopped safely.") }
+                catch (_: JSONException) { throw IOException("Memos 返回了无效的响应格式，同步已安全停止。") }
         }
 
     private fun endpoint(path: String, query: Map<String, String>, prefix: String = ""): URI {
@@ -327,15 +456,15 @@ class MemosClient(
         val status = response.code
         if (status in 200..299) return
         val message = when (status) {
-            in 300..399 -> "The server redirected this request. Use its final HTTPS URL in Settings."
-            401 -> "The access token expired or is invalid. Reconnect in Settings."
-            403 -> "The server denied this operation. Check the account in Settings."
-            404 -> "This item no longer exists on the server."
-            413 -> "This file exceeds the server upload limit. The original remains on this device."
-            410 -> "This server no longer accepts this request. Update Memoize."
+            in 300..399 -> "服务器发生了重定向，请在设置中填写最终的服务器地址。"
+            401 -> "访问令牌已过期或无效，请在设置中重新连接。"
+            403 -> "服务器拒绝了此操作，请检查设置中的账号权限。"
+            404 -> "该内容在服务器上已不存在。"
+            413 -> "文件大小超出了服务器上传限制，本地原始文件已保留。"
+            410 -> "当前服务器不再支持此接口，请更新 Memoize。"
             429 -> quotaMessage(response)?.let { throw MemosApiException(status, it, quotaExceeded = true) }
-                ?: "The server is busy. Memoize will retry."
-            else -> "Memos returned HTTP $status. Saved work remains on this device."
+                ?: "服务器繁忙，Memoize 将稍后自动重试。"
+            else -> "Memos 返回了 HTTP $status，已保存的内容仍安全保留在本地。"
         }
         val retry = response.header("Retry-After")?.let { raw ->
             raw.toLongOrNull()?.let { it.coerceIn(0, Long.MAX_VALUE / 1_000) * 1_000 }
@@ -352,13 +481,12 @@ class MemosClient(
         if (items.none { it.optString("reason") == "QUOTA_EXCEEDED" }) return null
         items.firstNotNullOfOrNull { item ->
             item.optJSONArray("violations")?.optJSONObject(0)?.optString("description")?.takeIf { it.isNotBlank() }
-        }?.take(300) ?: "A Memos usage limit was reached. Saved work remains on this device."
+        }?.take(300) ?: "已达到 Memos 使用配额限制，本地已保存的内容不受影响。"
     }.getOrNull()
 
     private fun validateDownload(uri: URI) {
-        require(uri.userInfo == null && uri.host != null &&
-            (uri.scheme == "https" || (allowLoopbackForTests && uri.scheme == "http" && isLoopback(uri.host)))) {
-            "Files require an HTTPS download URL."
+        require(uri.userInfo == null && uri.host != null && (uri.scheme == "https" || uri.scheme == "http")) {
+            "下载文件需要有效的 HTTP 或 HTTPS 地址。"
         }
     }
 
@@ -371,16 +499,16 @@ class MemosClient(
         private const val LEGACY_PREFIX = "api/v1/"
         private val prefixes = java.util.concurrent.ConcurrentHashMap<String, String>()
         private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-            .retryOnConnectionFailure(false).connectTimeout(30, TimeUnit.SECONDS).readTimeout(120, TimeUnit.SECONDS).build()
-        fun normalizedServer(value: String, allowLoopbackForTests: Boolean = false): URI {
-            val uri = try { URI(value.trim()) } catch (_: Exception) { throw IllegalArgumentException("Enter an HTTPS Memos server URL.") }
+            .retryOnConnectionFailure(false).connectTimeout(15, TimeUnit.SECONDS).readTimeout(120, TimeUnit.SECONDS).build()
+        fun normalizedServer(value: String, @Suppress("UNUSED_PARAMETER") allowLoopbackForTests: Boolean = false): URI {
+            val uri = try { URI(value.trim()) } catch (_: Exception) { throw IllegalArgumentException("请输入有效的 HTTP 或 HTTPS Memos 服务器地址。") }
             val scheme = uri.scheme?.lowercase()
             require(uri.host != null && uri.userInfo == null && uri.port in -1..65535 && uri.port != 0 &&
-                (scheme == "https" || (allowLoopbackForTests && scheme == "http" && isLoopback(uri.host)))) {
-                "Enter an HTTPS Memos server URL."
+                (scheme == "https" || scheme == "http")) {
+                "请输入有效的 HTTP 或 HTTPS Memos 服务器地址。"
             }
             require(uri.rawPath?.split('/')?.none { it == "." || it == ".." || it.contains("%2e", true) } != false) {
-                "Enter the server's direct HTTPS URL."
+                "请输入直接的服务器地址（不含路径跳转）。"
             }
             val port = if ((scheme == "https" && uri.port == 443) || (scheme == "http" && uri.port == 80)) -1 else uri.port
             return URI(scheme, null, uri.host.lowercase(), port, uri.path.orEmpty().trimEnd('/'), null, null)
@@ -392,7 +520,6 @@ class MemosClient(
         private fun resourceId(value: String, kind: String): String = value.removePrefix("$kind/").also {
             require(it.matches(Regex("[A-Za-z0-9][A-Za-z0-9-]{0,35}"))) { "The server returned an invalid $kind identity." }
         }
-        private fun isLoopback(host: String): Boolean = host in setOf("localhost", "127.0.0.1", "::1", "[::1]")
         private fun sameOrigin(left: URI, right: URI): Boolean = left.scheme.equals(right.scheme, true) &&
             left.host.equals(right.host, true) && (if (left.port == -1) defaultPort(left) else left.port) ==
             (if (right.port == -1) defaultPort(right) else right.port)

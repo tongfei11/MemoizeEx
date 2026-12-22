@@ -1,6 +1,6 @@
 package net.wastu.memoize.ui
 
-import androidx.core.net.toUri
+import android.os.Build
 import android.text.Layout
 import android.text.SpannableString
 import android.text.Spanned
@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
@@ -38,7 +39,8 @@ import net.wastu.memoize.data.TextMatch
 @Composable
 internal fun MarkdownPreviewText(source: String, matches: List<TextMatch>, style: TextStyle,
     color: Color, maxLines: Int, fullSource: String = source, sourceOffset: Int = 0,
-    onToggleTask: ((SourceEdit) -> Unit)? = null) {
+    onToggleTask: ((SourceEdit) -> Unit)? = null,
+    onLinkClick: ((LinkTapInfo) -> Unit)? = null) {
     val end = (sourceOffset + source.length.coerceAtMost(512)).coerceAtMost(fullSource.length)
     // Small windows style during composition so wrapped list items never draw without their indent.
     val immediate = remember(fullSource, sourceOffset, end) {
@@ -50,6 +52,7 @@ internal fun MarkdownPreviewText(source: String, matches: List<TextMatch>, style
     val parsed = immediate ?: deferred
     val display = if (parsed != null && parsed.first == sourceOffset && parsed.second.input == fullSource)
         previewSourceStyles(parsed.second, source, sourceOffset) else DisplayStyles(source, "", emptyList())
+    val projected = remember(display, matches) { projectPreview(display, matches) }
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val sizePx = with(density) { style.fontSize.toPx() }
@@ -64,11 +67,15 @@ internal fun MarkdownPreviewText(source: String, matches: List<TextMatch>, style
     }, update = { view ->
         view.maxLines = maxLines
         view.setTextSize(TypedValue.COMPLEX_UNIT_PX, sizePx)
-        view.setLineHeight(TypedValue.COMPLEX_UNIT_PX, lineHeightPx)
+        if (Build.VERSION.SDK_INT >= 34) {
+            view.setLineHeight(TypedValue.COMPLEX_UNIT_PX, lineHeightPx)
+        } else {
+            view.setLineHeight(lineHeightPx.roundToInt())
+        }
         view.letterSpacing = style.letterSpacing.value / style.fontSize.value
         view.typeface = sourceTypeface()
         view.setTextColor(color.toArgb())
-        view.text = nativeMarkdownPreview(display, colors, matches, view.paint)
+        view.text = nativeMarkdownPreview(projected.display, colors, projected.matches, view.paint)
         var downX = 0f
         var downY = 0f
         var downTime = 0L
@@ -93,21 +100,24 @@ internal fun MarkdownPreviewText(source: String, matches: List<TextMatch>, style
                                 val x = event.x
                                 if (x >= layout.getLineLeft(line) && x <= layout.getLineRight(line)) {
                                     val offset = layout.getOffsetForHorizontal(line, x)
-                                    if (onToggleTask != null) taskToggleAt(fullSource, sourceOffset + offset)?.let {
+                                    val originalOffset = projected.toSourceOffset(offset)
+                                    if (onToggleTask != null) taskToggleAt(fullSource, sourceOffset + originalOffset)?.let {
                                         onToggleTask(it)
                                         view.performClick()
                                         return@setOnTouchListener true
                                     }
-                                    val link = findLinkAt(display, offset)
+                                    val link = projected.linkAt(offset)
+                                        ?.let { hit -> hit.copy(range = TextMatch(sourceOffset + hit.range.start, sourceOffset + hit.range.end)) }
                                     if (link != null) {
-                                        try {
-                                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, link.first.toUri()).apply {
-                                                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            }
-                                            view.context.startActivity(intent)
-                                            view.performClick()
-                                            return@setOnTouchListener true
-                                        } catch (_: Exception) {}
+                                        if (onLinkClick != null) {
+                                            val loc = IntArray(2)
+                                            view.getLocationInWindow(loc)
+                                            onLinkClick(LinkTapInfo(link, loc[0] + event.x, loc[1] + event.y))
+                                        } else {
+                                            openUrlInBrowser(view.context, link.url)
+                                        }
+                                        view.performClick()
+                                        return@setOnTouchListener true
                                     }
                                 }
                             }
@@ -166,7 +176,117 @@ internal fun previewSourceStyles(display: DisplayStyles, source: String, offset:
         if (start < stop) ListParagraph(TextMatch(start - offset, stop - offset),
             (paragraph.contentStart - offset).coerceIn(start - offset, stop - offset)) else null
     }
-    return DisplayStyles(source, display.query, ranges, lists)
+    val linkDisplays = display.linkDisplays.mapNotNull { link ->
+        if (link.fullRange.start < offset || link.fullRange.end > end) return@mapNotNull null
+        LinkDisplay(
+            fullRange = TextMatch(link.fullRange.start - offset, link.fullRange.end - offset),
+            labelRange = TextMatch(link.labelRange.start - offset, link.labelRange.end - offset),
+            hiddenRanges = link.hiddenRanges.map { TextMatch(it.start - offset, it.end - offset) },
+            url = link.url,
+            title = link.title,
+            isMarkdownLink = link.isMarkdownLink,
+        )
+    }
+    return DisplayStyles(source, display.query, ranges, lists, linkDisplays)
+}
+
+internal data class ProjectedPreview(
+    val display: DisplayStyles,
+    val matches: List<TextMatch>,
+    private val displayToSource: IntArray,
+    private val linkTargets: List<Pair<TextMatch, LinkHit>>,
+) {
+    fun toSourceOffset(displayOffset: Int): Int {
+        if (displayToSource.isEmpty()) return 0
+        return displayToSource[displayOffset.coerceIn(0, displayToSource.lastIndex)]
+    }
+
+    fun linkAt(displayOffset: Int): LinkHit? =
+        linkTargets.firstOrNull { (range, _) -> displayOffset in range.start until range.end }?.second
+}
+
+/** Hide Markdown link punctuation and destination URL in previews while preserving tap/search/task mapping. */
+internal fun projectPreview(display: DisplayStyles, matches: List<TextMatch>): ProjectedPreview {
+    val source = display.input.toString()
+    val visibleLinks = display.linkDisplays.filter { link ->
+        matches.none { m -> link.hiddenRanges.any { h -> m.start < h.end && m.end > h.start } }
+    }
+    val hidden = visibleLinks.flatMap { it.hiddenRanges }.sortedBy { it.start }
+    if (hidden.isEmpty()) {
+        val bareTargets = display.ranges.filter { it.style == SourceStyle.LINK }.map {
+            val raw = source.substring(it.range.start.coerceIn(0, source.length), it.range.end.coerceIn(0, source.length))
+            it.range to parseLinkHit(raw, it.range)
+        }
+        return ProjectedPreview(display, matches, IntArray(source.length + 1) { it }, bareTargets)
+    }
+
+    val out = StringBuilder(source.length)
+    val srcToDisp = IntArray(source.length + 1)
+    val dispToSrc = ArrayList<Int>(source.length + 1)
+    var cursor = 0
+    for (h in hidden) {
+        val hStart = h.start.coerceIn(cursor, source.length)
+        val hEnd = h.end.coerceIn(hStart, source.length)
+        for (i in cursor until hStart) {
+            srcToDisp[i] = out.length
+            dispToSrc.add(i)
+            out.append(source[i])
+        }
+        for (i in hStart until hEnd) {
+            srcToDisp[i] = out.length
+        }
+        cursor = hEnd
+    }
+    for (i in cursor until source.length) {
+        srcToDisp[i] = out.length
+        dispToSrc.add(i)
+        out.append(source[i])
+    }
+    srcToDisp[source.length] = out.length
+    dispToSrc.add(source.length)
+
+    val outText = out.toString()
+    val projectedRanges = display.ranges.mapNotNull { styled ->
+        val s = srcToDisp[styled.range.start.coerceIn(0, source.length)]
+        val e = srcToDisp[styled.range.end.coerceIn(0, source.length)]
+        if (s < e) StyledRange(TextMatch(s, e), styled.style) else null
+    }
+    val projectedMatches = matches.mapNotNull { m ->
+        val s = srcToDisp[m.start.coerceIn(0, source.length)]
+        val e = srcToDisp[m.end.coerceIn(0, source.length)]
+        if (s < e) TextMatch(s, e) else null
+    }
+    val projectedLists = display.lists.mapNotNull { p ->
+        val s = srcToDisp[p.range.start.coerceIn(0, source.length)]
+        val e = srcToDisp[p.range.end.coerceIn(0, source.length)]
+        val c = srcToDisp[p.contentStart.coerceIn(0, source.length)].coerceIn(s, e)
+        if (s < e) ListParagraph(TextMatch(s, e), c) else null
+    }
+    val linkTargets = ArrayList<Pair<TextMatch, LinkHit>>()
+    val hiddenFullRanges = visibleLinks.map { it.fullRange }.toSet()
+    for (link in visibleLinks) {
+        val s = srcToDisp[link.labelRange.start.coerceIn(0, source.length)]
+        val e = srcToDisp[link.labelRange.end.coerceIn(0, source.length)]
+        if (s < e) {
+            linkTargets += TextMatch(s, e) to LinkHit(link.url, link.title, link.fullRange, link.isMarkdownLink)
+        }
+    }
+    for (styled in display.ranges) {
+        if (styled.style == SourceStyle.LINK && styled.range !in hiddenFullRanges) {
+            val s = srcToDisp[styled.range.start.coerceIn(0, source.length)]
+            val e = srcToDisp[styled.range.end.coerceIn(0, source.length)]
+            if (s < e) {
+                val raw = source.substring(styled.range.start.coerceIn(0, source.length), styled.range.end.coerceIn(0, source.length))
+                linkTargets += TextMatch(s, e) to parseLinkHit(raw, styled.range)
+            }
+        }
+    }
+    return ProjectedPreview(
+        display = DisplayStyles(outText, display.query, projectedRanges, projectedLists),
+        matches = projectedMatches,
+        displayToSource = dispToSrc.toIntArray(),
+        linkTargets = linkTargets,
+    )
 }
 
 /** Search spans come last so matches keep their readable colors over Markdown styling. */

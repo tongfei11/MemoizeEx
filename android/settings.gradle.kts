@@ -24,5 +24,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "Memoize"
+rootProject.name = "MemoizeEx"
 include(":app")

@@ -9,12 +9,36 @@ enum class AttachmentFilter { ANY, IMAGES, FILES }
 enum class NoteSort { NEWEST, OLDEST, UPDATED }
 enum class NoteProblem(val code: String) { CONFLICT("CONFLICT") }
 
+data class NoteSpace(
+    val name: String,
+    val title: String,
+    val description: String = "",
+    val icon: String = "",
+    val currentUserRole: String = "",
+)
+
+data class NoteView(
+    val name: String,
+    val title: String,
+    val filter: String,
+    val icon: String = "",
+    val sortOrder: Int = 0,
+)
+
+sealed interface SpaceFilter {
+    data object All : SpaceFilter
+    data object Unassigned : SpaceFilter
+    data class Space(val name: String) : SpaceFilter
+}
+
 data class NoteFilter(
     val query: String = "",
     val tag: String? = null,
     val attachments: AttachmentFilter = AttachmentFilter.ANY,
     val state: NoteState = NoteState.NORMAL,
     val sort: NoteSort = NoteSort.NEWEST,
+    val space: SpaceFilter = SpaceFilter.All,
+    val view: String? = null,
 )
 
 /** UTF-16 offsets, matching TextFieldState and the shared Mac search contract. */
@@ -57,10 +81,11 @@ data class MemoSnapshot(
     val attachments: List<NoteAttachment> = emptyList(),
     val pinned: Boolean = false,
     val location: NoteLocation? = null,
+    val space: String? = null,
 ) {
     fun sameBody(other: MemoSnapshot): Boolean =
         content == other.content && state == other.state && visibility == other.visibility &&
-            pinned == other.pinned && location == other.location &&
+            pinned == other.pinned && location == other.location && space == other.space &&
             attachments.map { it.id }.toSet() == other.attachments.map { it.id }.toSet()
 }
 
@@ -88,14 +113,15 @@ data class Note(
     val problem: NoteProblem? = null,
     val pinned: Boolean = false,
     val location: NoteLocation? = null,
+    val space: String? = null,
 ) {
     val hasConflict: Boolean get() = problem == NoteProblem.CONFLICT
     val isDirty: Boolean get() = revision > syncedRevision || deleteAfter != null
     val isBlankDraft: Boolean get() = remoteName == null && content.isBlank() && attachments.isEmpty() && location == null
     val title: String get() = content.lineSequence().firstOrNull { it.isNotBlank() }
-        ?.trim()?.take(120) ?: "New note"
+        ?.trim()?.take(120) ?: "新建笔记"
     fun snapshot(): MemoSnapshot = MemoSnapshot(
-        remoteName, content, createdAt, updatedAt, state, visibility, attachments, pinned, location,
+        remoteName, content, createdAt, updatedAt, state, visibility, attachments, pinned, location, space,
     )
 }
 
@@ -115,11 +141,12 @@ data class NotePreview(
     val problem: NoteProblem? = null,
     val pinned: Boolean = false,
     val location: NoteLocation? = null,
+    val space: String? = null,
 ) {
     val hasConflict: Boolean get() = problem == NoteProblem.CONFLICT
     val isBlankDraft: Boolean get() = remoteName == null && content.isBlank() && attachments.isEmpty() && location == null
     val title: String get() = content.lineSequence().firstOrNull { it.isNotBlank() }
-        ?.trim()?.take(120) ?: "New note"
+        ?.trim()?.take(120) ?: "新建笔记"
 }
 
 data class NoteResult(

@@ -10,10 +10,21 @@ import kotlinx.coroutines.ensureActive
 enum class SourceStyle { HEADING, BOLD, ITALIC, CODE, TAG, LINK, SYNTAX, SEARCH }
 data class StyledRange(val range: TextMatch, val style: SourceStyle)
 data class ListParagraph(val range: TextMatch, val contentStart: Int)
+data class LinkDisplay(
+    val fullRange: TextMatch,
+    val labelRange: TextMatch,
+    val hiddenRanges: List<TextMatch>,
+    val url: String,
+    val title: String?,
+    val isMarkdownLink: Boolean,
+)
 data class DisplayStyles(val input: CharSequence, val query: String, val ranges: List<StyledRange>,
-    val lists: List<ListParagraph> = emptyList())
+    val lists: List<ListParagraph> = emptyList(),
+    val linkDisplays: List<LinkDisplay> = emptyList())
+data class LinkHit(val url: String, val title: String?, val range: TextMatch, val isMarkdownLink: Boolean)
+data class LinkTapInfo(val hit: LinkHit, val windowX: Float, val windowY: Float)
 
-private val heading = Regex("(?m)^ {0,3}#{1,6}[^\\n]*")
+private val heading = Regex("(?m)^ {0,3}#{1,6}(?:[ \\t][^\\n]*|$)")
 private val headingMarker = Regex("^ {0,3}(#{1,6})(?=[ \t]|$)")
 private val closingHeadingMarker = Regex("[ \t]+(#+)[ \t]*$")
 private val bold = Regex("\\*\\*[^\\n]*?\\*\\*|__[^\\n]*?__")
@@ -37,7 +48,98 @@ internal fun resolveLinkUrl(linkText: String): String {
             trimmed.drop(1).dropLast(1).trim()
         else -> trimmed
     }
-    return if (raw.startsWith("www.", ignoreCase = true)) "https://$raw" else raw
+    return normalizeLinkUrl(raw)
+}
+
+internal fun normalizeLinkUrl(raw: String): String {
+    val trimmed = raw.trim()
+    return if (trimmed.startsWith("www.", ignoreCase = true)) "https://$trimmed" else trimmed
+}
+
+internal fun formatMarkdownLink(title: String?, url: String): String {
+    val cleanUrl = normalizeLinkUrl(url)
+    val cleanTitle = title
+        ?.replace(Regex("[\\r\\n]+"), " ")
+        ?.replace("[", "［")
+        ?.replace("]", "］")
+        ?.replace(Regex("\\s{2,}"), " ")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+    return if (cleanTitle == null) cleanUrl else "[$cleanTitle]($cleanUrl)"
+}
+
+internal fun parseLinkHit(raw: String, range: TextMatch): LinkHit {
+    val md = markdownLink.matchEntire(raw.trim())
+    if (md != null) {
+        return LinkHit(
+            url = normalizeLinkUrl(md.groupValues[2]),
+            title = md.groupValues[1],
+            range = range,
+            isMarkdownLink = true,
+        )
+    }
+    val auto = autolink.matchEntire(raw.trim())
+    if (auto != null) {
+        return LinkHit(
+            url = normalizeLinkUrl(auto.groupValues[1]),
+            title = null,
+            range = range,
+            isMarkdownLink = false,
+        )
+    }
+    return LinkHit(
+        url = normalizeLinkUrl(raw),
+        title = null,
+        range = range,
+        isMarkdownLink = false,
+    )
+}
+
+internal fun findBareLinks(source: String): List<LinkHit> {
+    if (source.isEmpty()) return emptyList()
+    val codeMatches = code.findAll(source).toList()
+    val markdownMatches = markdownLink.findAll(source).filter { m ->
+        codeMatches.none { m.range.first >= it.range.first && m.range.last <= it.range.last }
+    }.toList()
+    val autolinkMatches = autolink.findAll(source).filter { m ->
+        codeMatches.none { m.range.first >= it.range.first && m.range.last <= it.range.last }
+    }.toList()
+    val bareUrls = matchWrittenUrls(source).filter { u ->
+        codeMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 } &&
+        markdownMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 } &&
+        autolinkMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 }
+    }
+    val hits = ArrayList<LinkHit>(autolinkMatches.size + bareUrls.size)
+    for (m in autolinkMatches) {
+        val url = normalizeLinkUrl(m.groupValues[1])
+        if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+            hits += LinkHit(url, null, TextMatch(m.range.first, m.range.last + 1), isMarkdownLink = false)
+        }
+    }
+    for (u in bareUrls) {
+        val raw = source.substring(u.start, u.end)
+        val url = normalizeLinkUrl(raw)
+        if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+            hits += LinkHit(url, null, u, isMarkdownLink = false)
+        }
+    }
+    return hits.sortedBy { it.range.start }
+}
+
+internal fun linkReplacementEdit(selection: TextRange, range: TextMatch, replacement: String): SourceEdit {
+    val delta = replacement.length - (range.end - range.start)
+    val nextSelection = when {
+        selection.end <= range.start -> selection
+        selection.start >= range.end -> TextRange(
+            (selection.start + delta).coerceAtLeast(0),
+            (selection.end + delta).coerceAtLeast(0),
+        )
+        else -> {
+            val end = range.start + replacement.length
+            TextRange(end, end)
+        }
+    }
+    return SourceEdit(TextRange(range.start, range.end), replacement, nextSelection)
 }
 
 internal fun matchWrittenUrls(source: String): List<TextMatch> {
@@ -81,15 +183,18 @@ internal fun matchWrittenUrls(source: String): List<TextMatch> {
     return result
 }
 
-internal fun findLinkAt(display: DisplayStyles, offset: Int): Pair<String, TextMatch>? {
+internal fun findLinkHitAt(display: DisplayStyles, offset: Int): LinkHit? {
     val styled = display.ranges.firstOrNull { it.style == SourceStyle.LINK && offset in it.range.start until it.range.end }
         ?: return null
     val raw = display.input.subSequence(
         styled.range.start.coerceIn(0, display.input.length),
         styled.range.end.coerceIn(0, display.input.length)
     ).toString()
-    return resolveLinkUrl(raw) to styled.range
+    return parseLinkHit(raw, styled.range)
 }
+
+internal fun findLinkAt(display: DisplayStyles, offset: Int): Pair<String, TextMatch>? =
+    findLinkHitAt(display, offset)?.let { it.url to it.range }
 
 /** Bound display annotations around the viewport; source and full-body repository search stay exact. */
 suspend fun sourceStyles(input: CharSequence, query: String, anchor: Int = 0, visibleEnd: Int = anchor + 1_024): DisplayStyles {
@@ -155,20 +260,49 @@ internal fun windowStyles(input: CharSequence, query: String, anchor: Int, visib
             }
         }
     }
+    val linkDisplays = ArrayList<LinkDisplay>(markdownLinkMatches.size + autolinkMatches.size)
     markdownLinkMatches.forEach { match ->
         val from = match.range.first
         val to = match.range.last + 1
-        ranges += StyledRange(TextMatch(start + from, start + to), SourceStyle.LINK)
-        marker(from, from + 1)
         val textGroup = match.groups[1]!!
         val urlGroup = match.groups[2]!!
+        val fullRange = TextMatch(start + from, start + to)
+        val labelRange = TextMatch(start + textGroup.range.first, start + textGroup.range.last + 1)
+        val hiddenRanges = listOf(
+            TextMatch(start + from, start + from + 1),
+            TextMatch(start + textGroup.range.last + 1, start + to),
+        )
+        linkDisplays += LinkDisplay(
+            fullRange = fullRange,
+            labelRange = labelRange,
+            hiddenRanges = hiddenRanges,
+            url = normalizeLinkUrl(urlGroup.value),
+            title = textGroup.value,
+            isMarkdownLink = true,
+        )
+        ranges += StyledRange(fullRange, SourceStyle.LINK)
+        marker(from, from + 1)
         marker(textGroup.range.last + 1, urlGroup.range.first)
         marker(to - 1, to)
     }
     autolinkMatches.forEach { match ->
         val from = match.range.first
         val to = match.range.last + 1
-        ranges += StyledRange(TextMatch(start + from, start + to), SourceStyle.LINK)
+        val fullRange = TextMatch(start + from, start + to)
+        val labelRange = TextMatch(start + from + 1, start + to - 1)
+        val hiddenRanges = listOf(
+            TextMatch(start + from, start + from + 1),
+            TextMatch(start + to - 1, start + to),
+        )
+        linkDisplays += LinkDisplay(
+            fullRange = fullRange,
+            labelRange = labelRange,
+            hiddenRanges = hiddenRanges,
+            url = normalizeLinkUrl(match.groupValues[1]),
+            title = null,
+            isMarkdownLink = false,
+        )
+        ranges += StyledRange(fullRange, SourceStyle.LINK)
         marker(from, from + 1)
         marker(to - 1, to)
     }
@@ -193,7 +327,7 @@ internal fun windowStyles(input: CharSequence, query: String, anchor: Int, visib
         }
         lineStart = paragraphEnd
     }
-    return DisplayStyles(input, query, ranges, lists)
+    return DisplayStyles(input, query, ranges, lists, linkDisplays)
 }
 
 private data class ListItemPrefix(val indent: String, val marker: String, val gap: String, val task: Boolean, val length: Int) {
@@ -362,19 +496,19 @@ fun listIndent(source: String, selection: TextRange, outdent: Boolean): SourceEd
 }
 
 internal enum class SourceFormat(val label: String, val delimiter: String, val icon: Int) {
-    BOLD("Bold", "**", R.drawable.ic_format_bold),
-    ITALIC("Italic", "*", R.drawable.ic_format_italic),
-    CODE("Inline code", "`", R.drawable.ic_code),
+    BOLD("粗体", "**", R.drawable.ic_format_bold),
+    ITALIC("斜体", "*", R.drawable.ic_format_italic),
+    CODE("行内代码", "`", R.drawable.ic_code),
 }
 
 internal enum class SourceBlockFormat(val label: String, val marker: String) {
-    HEADING_1("Heading 1", "# "),
-    HEADING_2("Heading 2", "## "),
-    HEADING_3("Heading 3", "### "),
-    PARAGRAPH("Normal paragraph", ""),
-    BULLETED("Bullet list", "- "),
-    NUMBERED("Numbered list", "1. "),
-    CHECKLIST("Checklist", "- [ ] ");
+    HEADING_1("一级标题", "# "),
+    HEADING_2("二级标题", "## "),
+    HEADING_3("三级标题", "### "),
+    PARAGRAPH("正文段落", ""),
+    BULLETED("无序列表", "- "),
+    NUMBERED("有序列表", "1. "),
+    CHECKLIST("待办清单", "- [ ] ");
 
     val isList: Boolean get() = this == BULLETED || this == NUMBERED || this == CHECKLIST
 }

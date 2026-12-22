@@ -11,7 +11,7 @@ suspend fun showUndoUntil(
     message: String,
     deadline: Long,
     onUndo: suspend () -> Boolean,
-    expiredMessage: String = "Undo expired. Recovery versions are available in Settings.",
+    expiredMessage: String = "撤销已超时，可在“恢复版本”中找回。",
 ) {
     snackbar.currentSnackbarData?.dismiss()
     val remaining = deadline - System.currentTimeMillis()
@@ -20,7 +20,7 @@ suspend fun showUndoUntil(
         return
     }
     val result = withTimeoutOrNull(remaining) {
-        snackbar.showSnackbar(message, "Undo", duration = SnackbarDuration.Indefinite)
+        snackbar.showSnackbar(message, "撤销", duration = SnackbarDuration.Indefinite)
     }
     if (result == SnackbarResult.ActionPerformed && !onUndo()) snackbar.showSnackbar(expiredMessage)
 }

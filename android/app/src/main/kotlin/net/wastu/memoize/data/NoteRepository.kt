@@ -1,6 +1,7 @@
 package net.wastu.memoize.data
 
 import android.content.Context
+import androidx.core.content.edit
 import androidx.room.RoomRawQuery
 import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
@@ -8,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.Closeable
@@ -30,6 +32,7 @@ class NoteRepository private constructor(
     val originalsDirectory: File,
     val cacheDirectory: File,
     private val clock: () -> Long,
+    private val recoveryLimitProvider: () -> Int = { DEFAULT_RECOVERY_LIMIT },
 ) : Closeable {
     private val dao = database.notes()
     val changes: Flow<Unit> = dao.observeChanges(account).map { }
@@ -55,26 +58,34 @@ class NoteRepository private constructor(
         val cachedAccounts = requireNotNull(requireNotNull(cacheDirectory.parentFile).parentFile)
         return NoteRepository(database, account,
             File(originalAccounts, "$namespace/originals").apply { mkdirs() },
-            File(cachedAccounts, "$namespace/attachments").apply { mkdirs() }, clock)
+            File(cachedAccounts, "$namespace/attachments").apply { mkdirs() }, clock, recoveryLimitProvider)
     }
 
     suspend fun get(id: String): Note? = dao.get(account, id)?.note()
     fun observeNote(id: String): Flow<Note?> = dao.observeNote(account, id).map { it?.note() }
     suspend fun all(): List<Note> = dao.all(account).map { it.note() }
     fun observe(filter: NoteFilter = NoteFilter()): Flow<List<NoteResult>> =
-        dao.observeChanges(account).map { search(filter) }
+        combine(dao.observeChanges(account), dao.observeViews(account)) { _, _ -> Unit }.map { search(filter) }
 
     suspend fun search(filter: NoteFilter = NoteFilter()): List<NoteResult> = withContext(Dispatchers.Default) {
         val queryContext = currentCoroutineContext()
         val query = LiteralSearch.prepare(filter.query)
         val indexQuery = query.indexExpression
         val rows = if (indexQuery == null) dao.previews(account, filter.state.name) else dao.queryPreviews(RoomRawQuery(
-            "SELECT notes.account, notes.id, notes.content, notes.searchContent, notes.createdAt, notes.updatedAt, notes.state, notes.visibility, notes.remoteName, notes.error, notes.attachmentsJson, notes.tagsJson, notes.problemCode, notes.pinned, notes.locationJson FROM notes JOIN note_search ON notes.rowid = note_search.rowid WHERE notes.account = ? AND notes.deleteAfter IS NULL AND notes.state = ? AND note_search MATCH ? ORDER BY notes.pinned DESC, notes.createdAt DESC, notes.id ASC",
+            "SELECT notes.account, notes.id, notes.content, notes.searchContent, notes.createdAt, notes.updatedAt, notes.state, notes.visibility, notes.remoteName, notes.error, notes.attachmentsJson, notes.tagsJson, notes.problemCode, notes.pinned, notes.locationJson, notes.space FROM notes JOIN note_search ON notes.rowid = note_search.rowid WHERE notes.account = ? AND notes.deleteAfter IS NULL AND notes.state = ? AND note_search MATCH ? ORDER BY notes.pinned DESC, notes.createdAt DESC, notes.id ASC",
         ) { statement -> statement.bindText(1, account); statement.bindText(2, filter.state.name); statement.bindText(3, indexQuery) })
+        val activeView = filter.view?.let { viewName -> dao.views(account).firstOrNull { it.name == viewName } }
+        val nowMillis = clock()
         val results = rows.asSequence().onEach { queryContext.ensureActive() }
             .map { entity -> entity to entity.preview() }
             .filter { (_, note) -> !note.isBlankDraft }
+            .filter { (_, note) -> when (val s = filter.space) {
+                SpaceFilter.All -> true
+                SpaceFilter.Unassigned -> note.space == null
+                is SpaceFilter.Space -> note.space == s.name
+            } }
             .filter { (_, note) -> filter.tag == null || note.tags.any { it == filter.tag || it.startsWith("${filter.tag}/") } }
+            .filter { (_, note) -> activeView == null || MemosFilter.matches(note, activeView.filter, nowMillis) }
             .filter { (_, note) -> when (filter.attachments) {
                 AttachmentFilter.ANY -> true
                 AttachmentFilter.IMAGES -> note.attachments.any { it.isImage }
@@ -95,9 +106,42 @@ class NoteRepository private constructor(
     suspend fun tags(): List<String> = dao.tagRows(account)
         .flatMap(SnapshotCodec::tags).distinct().sorted()
 
-    suspend fun create(id: String = UUID.randomUUID().toString().lowercase(), createdAt: Long = clock()): Note = transaction {
+    fun observeSpaces(): Flow<List<NoteSpace>> = dao.observeSpaces(account).map { list -> list.map { it.space() } }
+    suspend fun spaces(): List<NoteSpace> = dao.spaces(account).map { it.space() }
+    suspend fun replaceSpaces(spaces: List<NoteSpace>) = transaction {
+        val entities = spaces.map { SpaceEntity(account, it.name, it.title, it.description, it.icon, it.currentUserRole) }
+        if (entities.isEmpty()) {
+            dao.clearSpaces(account)
+        } else {
+            dao.deleteSpacesNotIn(account, entities.map { it.name })
+            dao.putSpaces(entities)
+        }
+    }
+    suspend fun upsertSpace(space: NoteSpace) = transaction {
+        dao.putSpace(SpaceEntity(account, space.name, space.title, space.description, space.icon, space.currentUserRole))
+    }
+
+    fun observeViews(): Flow<List<NoteView>> = dao.observeViews(account).map { list -> list.map { it.view() } }
+    suspend fun views(): List<NoteView> = dao.views(account).map { it.view() }
+    suspend fun replaceViews(views: List<NoteView>) = transaction {
+        val entities = views.mapIndexed { index, it ->
+            ViewEntity(account, it.name, it.title, it.filter, it.icon, it.sortOrder.takeIf { it > 0 } ?: index)
+        }
+        if (entities.isEmpty()) {
+            dao.clearViews(account)
+        } else {
+            dao.deleteViewsNotIn(account, entities.map { it.name })
+            dao.putViews(entities)
+        }
+    }
+
+    suspend fun create(
+        id: String = UUID.randomUUID().toString().lowercase(),
+        createdAt: Long = clock(),
+        space: String? = null,
+    ): Note = transaction {
         require(dao.get(account, id) == null) { "A note with this identity already exists" }
-        val note = NoteEntity(account, id, createdAt = createdAt, updatedAt = createdAt)
+        val note = NoteEntity(account, id, createdAt = createdAt, updatedAt = createdAt, space = space?.takeIf { it.isNotBlank() })
         dao.put(note)
         note.note()
     }
@@ -171,8 +215,26 @@ class NoteRepository private constructor(
         dao.put(saved); queue(saved); saved.note()
     }
 
+    suspend fun setSpace(id: String, space: String?): Note = transaction {
+        val current = requireNote(id)
+        val normalized = space?.takeIf { it.isNotBlank() }
+        if (current.space == normalized) return@transaction current.note()
+        val nextVisibility = if (normalized == null && current.visibility == NoteVisibility.SPACE.name) {
+            NoteVisibility.PRIVATE.name
+        } else {
+            current.visibility
+        }
+        val saved = current.copy(space = normalized, visibility = nextVisibility, revision = current.revision + 1, updatedAt = clock())
+        dao.put(saved); queue(saved); saved.note()
+    }
+
     suspend fun markDeleted(id: String): Long = transaction {
         val current = requireNote(id)
+        if (current.note().isBlankDraft) {
+            dao.delete(account, id)
+            dao.deletePending(account, id)
+            return@transaction clock()
+        }
         val deadline = clock() + 5_000
         val snapshot = durableSnapshot(current.note().snapshot())
         saveRecovery(current, snapshot, "Deleted note")
@@ -272,13 +334,15 @@ class NoteRepository private constructor(
         }
         val remoteAttachments = remote.attachments.associateBy { it.id }
         val attachments = readAttachments(current.attachmentsJson).map { local ->
-            remoteAttachments[local.id]?.copy(localPath = local.localPath, uploaded = true) ?: local
+            val remoteFile = remoteAttachments[local.id] ?: return@map local
+            val preservedSize = preservedLocalSize(local)
+            remoteFile.copy(localPath = local.localPath, size = preservedSize ?: remoteFile.size, uploaded = true)
         }
         val saved = current.copy(
             remoteName = remote.remoteName, syncedRevision = maxOf(current.syncedRevision, sentRevision),
             baseJson = SnapshotCodec.snapshot(remote), sentJson = null, sentRevision = null,
             attachmentsJson = SnapshotCodec.attachments(attachments), error = null,
-            pinned = remote.pinned, locationJson = SnapshotCodec.location(remote.location),
+            pinned = remote.pinned, locationJson = SnapshotCodec.location(remote.location), space = remote.space,
         )
         dao.put(saved)
         if (saved.revision > saved.syncedRevision || saved.deleteAfter != null) queue(saved) else dao.deletePending(account, id)
@@ -346,13 +410,18 @@ class NoteRepository private constructor(
             state = remote.state.name, visibility = remote.visibility.name, remoteName = name,
             revision = current?.revision ?: 0, syncedRevision = current?.revision ?: 0,
             baseJson = SnapshotCodec.snapshot(remote),
-            attachmentsJson = SnapshotCodec.attachments(remote.attachments.map { it.copy(localPath = cached[it.id]?.localPath, uploaded = true) }),
+            attachmentsJson = SnapshotCodec.attachments(remote.attachments.map { remoteFile ->
+                val local = cached[remoteFile.id]
+                val preservedSize = local?.let(::preservedLocalSize)
+                remoteFile.copy(localPath = local?.localPath, size = preservedSize ?: remoteFile.size, uploaded = true)
+            }),
             tagsJson = SnapshotCodec.tags(MemosTags.extract(remote.content)),
             selectionStart = current?.selectionStart?.coerceAtMost(remote.content.length) ?: 0,
             selectionEnd = current?.selectionEnd?.coerceAtMost(remote.content.length) ?: 0,
             scroll = current?.scroll ?: 0,
             pinned = remote.pinned,
             locationJson = SnapshotCodec.location(remote.location),
+            space = remote.space,
         )
         // An unchanged row must not be rewritten: every write invalidates observers and re-runs searches.
         if (saved != current) dao.put(saved)
@@ -383,6 +452,7 @@ class NoteRepository private constructor(
             }),
             state = snapshot.state.name, visibility = if (existing == null) NoteVisibility.PRIVATE.name else snapshot.visibility.name,
             pinned = snapshot.pinned, locationJson = SnapshotCodec.location(snapshot.location),
+            space = if (existing == null) null else snapshot.space,
             revision = current.revision + 1, updatedAt = clock(), error = null, problemCode = null, deleteAfter = null,
             sentJson = null, sentRevision = null)
         dao.put(saved); queue(saved)
@@ -595,19 +665,53 @@ class NoteRepository private constructor(
             error = null))
     }
     private suspend fun saveRecovery(note: NoteEntity, snapshot: MemoSnapshot, reason: String) {
+        if (note.remoteName == null && snapshot.content.isBlank() && snapshot.attachments.isEmpty() && snapshot.location == null) return
         val encoded = SnapshotCodec.snapshot(durableSnapshot(snapshot))
         if (dao.recovery(account, note.id).any { it.snapshotJson == encoded && it.reason == reason }) return
         dao.putRecovery(RecoveryEntity(account, UUID.randomUUID().toString(), note.id, encoded, reason, clock()))
+        pruneRecoveryForNote(note.id, recoveryLimitProvider())
+    }
+
+    suspend fun pruneRecoveries(limit: Int = recoveryLimitProvider()) = transaction {
+        if (limit <= 0) return@transaction
+        for (noteId in dao.recoveryNoteIds(account)) {
+            pruneRecoveryForNote(noteId, limit)
+        }
+    }
+
+    private suspend fun pruneRecoveryForNote(noteId: String, limit: Int) {
+        if (limit <= 0) return
+        val revisions = dao.recovery(account, noteId)
+        if (revisions.size > limit) {
+            revisions.drop(limit).forEach { dao.deleteRecovery(account, it.id) }
+        }
     }
 
     private suspend fun durableSnapshot(snapshot: MemoSnapshot): MemoSnapshot =
         snapshot.copy(attachments = snapshot.attachments.map { promoteCachedAttachment(it) })
 
+    /** Keep local original byte length when server media processing reports a different size. */
+    private fun preservedLocalSize(local: NoteAttachment): Long? {
+        val file = local.localPath?.let(::File)?.takeIf { it.isFile } ?: return null
+        val length = file.length()
+        return when {
+            length == local.size -> length
+            local.uploaded && local.remoteName != null && length > 0L -> length
+            else -> null
+        }
+    }
+
     private suspend fun promoteCachedAttachment(attachment: NoteAttachment): NoteAttachment = withContext(Dispatchers.IO) {
         val local = attachment.localPath?.let(::File)?.takeIf { it.isFile }
+        val inOriginals = local?.canonicalFile?.toPath()?.startsWith(originalsDirectory.canonicalFile.toPath()) == true
         if (local != null) {
-            if (local.length() != attachment.size) throw IOException("The saved attachment original is incomplete.")
-            if (local.canonicalFile.toPath().startsWith(originalsDirectory.canonicalFile.toPath())) return@withContext attachment
+            if (local.length() != attachment.size) {
+                if (inOriginals && attachment.uploaded && attachment.remoteName != null && local.length() > 0L) {
+                    return@withContext attachment.copy(size = local.length())
+                }
+                throw IOException("The saved attachment original is incomplete.")
+            }
+            if (inOriginals) return@withContext attachment
         }
         val original = originalAttachmentFile(attachment.id)
         if (!original.isFile) {
@@ -631,7 +735,14 @@ class NoteRepository private constructor(
                 }
             }
         }
-        if (original.length() != attachment.size) throw IOException("The saved attachment original is incomplete.")
+        if (original.length() != attachment.size) {
+            if (attachment.uploaded && attachment.remoteName != null && original.length() > 0L) {
+                FileChannel.open(original.toPath(), StandardOpenOption.READ).use { it.force(true) }
+                syncOriginalDirectories()
+                return@withContext attachment.copy(localPath = original.absolutePath, size = original.length())
+            }
+            throw IOException("The saved attachment original is incomplete.")
+        }
         FileChannel.open(original.toPath(), StandardOpenOption.READ).use { it.force(true) }
         syncOriginalDirectories()
         attachment.copy(localPath = original.absolutePath)
@@ -676,11 +787,14 @@ class NoteRepository private constructor(
         NoteVisibility.valueOf(visibility), remoteName, revision, syncedRevision,
         baseJson?.let(::readSnapshot), sentJson?.let(::readSnapshot), sentRevision,
         deleteAfter, if (hasConflict) CONFLICT_MESSAGE else error, selectionStart, selectionEnd, scroll,
-        readAttachments(attachmentsJson), SnapshotCodec.tags(tagsJson), problem, pinned, SnapshotCodec.location(locationJson))
+        readAttachments(attachmentsJson), SnapshotCodec.tags(tagsJson), problem, pinned, SnapshotCodec.location(locationJson), space)
 
     private fun NotePreviewRow.preview(): NotePreview = NotePreview(id, account, content, createdAt, updatedAt,
         NoteState.valueOf(state), NoteVisibility.valueOf(visibility), remoteName, if (problemCode == NoteProblem.CONFLICT.code) CONFLICT_MESSAGE else error,
-        readAttachments(attachmentsJson), SnapshotCodec.tags(tagsJson), NoteProblem.entries.firstOrNull { it.code == problemCode }, pinned, SnapshotCodec.location(locationJson))
+        readAttachments(attachmentsJson), SnapshotCodec.tags(tagsJson), NoteProblem.entries.firstOrNull { it.code == problemCode }, pinned, SnapshotCodec.location(locationJson), space)
+
+    private fun SpaceEntity.space(): NoteSpace = NoteSpace(name, title, description, icon, currentUserRole)
+    private fun ViewEntity.view(): NoteView = NoteView(name, title, filter, icon, sortOrder)
 
     override fun close() { database.close() }
 
@@ -689,13 +803,25 @@ class NoteRepository private constructor(
         private fun accountHash(account: String): String = java.security.MessageDigest.getInstance("SHA-256")
             .digest(account.toByteArray()).joinToString("") { "%02x".format(it) }
         const val LOCAL_ACCOUNT = "local"
-        const val CONFLICT_MESSAGE = "A server edit conflicts with this note. Both versions are preserved. Choose a recovery version to continue."
+        const val DEFAULT_RECOVERY_LIMIT = 3
+        private const val SETTINGS_PREFS = "memoize_settings"
+        private const val KEY_RECOVERY_LIMIT = "recovery_max_versions"
+        const val CONFLICT_MESSAGE = "服务器上的编辑与本地笔记发生冲突，两个版本均已保留，请在恢复版本中选择其一继续。"
+        fun loadRecoveryLimit(context: Context): Int =
+            context.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_RECOVERY_LIMIT, DEFAULT_RECOVERY_LIMIT)
+        fun saveRecoveryLimit(context: Context, limit: Int) {
+            context.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+                .edit { putInt(KEY_RECOVERY_LIMIT, limit.coerceAtLeast(0)) }
+        }
         fun open(context: Context, account: String = LOCAL_ACCOUNT, databaseName: String = "memoize.db", clock: () -> Long = System::currentTimeMillis): NoteRepository {
             require(account.isNotBlank())
+            val appContext = context.applicationContext ?: context
             val namespace = accountHash(account)
-            return NoteRepository(NoteDatabase.open(context, databaseName), account,
-                File(context.filesDir, "accounts/$namespace/originals").apply { mkdirs() },
-                File(context.cacheDir, "accounts/$namespace/attachments").apply { mkdirs() }, clock)
+            return NoteRepository(NoteDatabase.open(appContext, databaseName), account,
+                File(appContext.filesDir, "accounts/$namespace/originals").apply { mkdirs() },
+                File(appContext.cacheDir, "accounts/$namespace/attachments").apply { mkdirs() }, clock,
+                recoveryLimitProvider = { loadRecoveryLimit(appContext) })
         }
     }
 }

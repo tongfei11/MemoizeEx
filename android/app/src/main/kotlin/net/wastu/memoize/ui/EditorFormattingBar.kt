@@ -3,10 +3,8 @@ package net.wastu.memoize.ui
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -52,57 +50,61 @@ internal fun EditorFormattingBar(state: NativeSourceState, enabled: Boolean, can
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp).testTag("editorFormattingBar"),
             verticalAlignment = Alignment.CenterVertically) {
-            FormattingButton(R.drawable.ic_undo, "Undo edit", enabled && state.canUndo, action = state::undo)
-            FormattingButton(R.drawable.ic_redo, "Redo edit", enabled && state.canRedo, action = state::redo)
-            VerticalDivider(Modifier.height(24.dp).padding(horizontal = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
             Row(Modifier.weight(1f).horizontalScroll(actionsScroll)
                 .testTag(if (actionsScroll.isScrollInProgress) "editorFormattingActionsScrolling" else "editorFormattingActions")) {
-                FormattingButton(R.drawable.ic_format_bold, "Bold", commands, active(SourceStyle.BOLD)) {
+                FormattingButton(R.drawable.ic_format_bold, "粗体", commands, active(SourceStyle.BOLD), toggleable = true) {
                     state.finishComposition()
                     state.format(SourceFormat.BOLD)
                 }
-                FormattingButton(R.drawable.ic_format_italic, "Italic", commands, active(SourceStyle.ITALIC)) {
+                FormattingButton(R.drawable.ic_format_italic, "斜体", commands, active(SourceStyle.ITALIC), toggleable = true) {
                     state.finishComposition()
                     state.format(SourceFormat.ITALIC)
                 }
-                FormattingButton(R.drawable.ic_format_heading, "Heading", commands, active(SourceStyle.HEADING)) {
+                FormattingButton(R.drawable.ic_format_heading, "标题", commands, active(SourceStyle.HEADING), toggleable = true) {
                     state.finishComposition()
                     state.formatBlock(SourceBlockFormat.HEADING_1)
                 }
-                FormattingButton(R.drawable.ic_list_bulleted, "Bullet list", commands) {
+                FormattingButton(R.drawable.ic_list_bulleted, "无序列表", commands) {
                     state.finishComposition()
                     state.formatBlock(SourceBlockFormat.BULLETED)
                 }
-                FormattingButton(R.drawable.ic_list_numbered, "Numbered list", commands) {
+                FormattingButton(R.drawable.ic_list_numbered, "有序列表", commands) {
                     state.finishComposition()
                     state.formatBlock(SourceBlockFormat.NUMBERED)
                 }
-                FormattingButton(R.drawable.ic_checklist, "Checklist", commands) {
+                FormattingButton(R.drawable.ic_checklist, "待办清单", commands) {
                     state.finishComposition()
                     state.formatBlock(SourceBlockFormat.CHECKLIST)
                 }
-                FormattingButton(R.drawable.ic_code, "Inline code", commands, active(SourceStyle.CODE)) {
+                FormattingButton(R.drawable.ic_code, "行内代码", commands, active(SourceStyle.CODE)) {
                     state.finishComposition()
                     state.format(SourceFormat.CODE)
                 }
-                FormattingButton(R.drawable.ic_format_indent_increase, "Indent", commands &&
+                FormattingButton(R.drawable.ic_format_indent_increase, "增加缩进", commands &&
                     sourceIndent(state.text, state.selection, false) != null) {
                     state.finishComposition()
                     state.indent(false)
                 }
-                FormattingButton(R.drawable.ic_format_indent_decrease, "Outdent", commands &&
+                FormattingButton(R.drawable.ic_format_indent_decrease, "减少缩进", commands &&
                     sourceIndent(state.text, state.selection, true) != null) {
                     state.finishComposition()
                     state.indent(true)
                 }
-                FormattingButton(R.drawable.ic_attach, "Attach file or photo", enabled && canAttach, action = onAttach)
+                FormattingButton(R.drawable.ic_attach, "添加文件或图片", enabled && canAttach, action = onAttach)
             }
         }
     }
 }
 
 @Composable
-private fun FormattingButton(icon: Int, description: String, enabled: Boolean, selected: Boolean = false, action: () -> Unit) {
+private fun FormattingButton(
+    icon: Int,
+    description: String,
+    enabled: Boolean,
+    selected: Boolean = false,
+    toggleable: Boolean = false,
+    action: () -> Unit,
+) {
     val inputMode = LocalInputModeManager.current.inputMode
     // Active styles square off; presses squish further, following the expressive icon button shapes.
     IconButton(onClick = action, enabled = enabled,
@@ -112,7 +114,7 @@ private fun FormattingButton(icon: Int, description: String, enabled: Boolean, s
             containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent,
             contentColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant),
         modifier = Modifier.size(48.dp).then(
-            if (description in listOf("Bold", "Italic", "Heading")) Modifier.semantics { this.selected = selected } else Modifier
+            if (toggleable) Modifier.semantics { this.selected = selected } else Modifier
         ).focusProperties { canFocus = inputMode == InputMode.Keyboard }) {
         AppIcon(icon, description)
     }

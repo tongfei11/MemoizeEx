@@ -20,16 +20,21 @@ interface PublicReleaseApi {
 
 data class AndroidUpdate(val versionName: String, val versionCode: Int, val apkAddress: String, val sha256: String = "")
 
-class GitHubAndroidUpdates(private val api: PublicReleaseApi = UrlConnectionReleaseApi()) {
+class GitHubAndroidUpdates(
+    private val api: PublicReleaseApi = UrlConnectionReleaseApi(),
+    private val repository: String = DEFAULT_REPOSITORY,
+) {
+    private val startUrl = "https://api.github.com/repos/$repository/releases?per_page=100"
+
     suspend fun find(installedCode: Long, certificate: String): AndroidUpdate? {
         val visited = mutableSetOf<String>()
-        var page: String? = start
+        var page: String? = startUrl
         var newest: AndroidUpdate? = null
         var reachedCurrentOrOlder = false
 
         while (page != null && !reachedCurrentOrOlder) {
             val address = page
-            require(validPage(address) && visited.add(address)) { "Invalid or repeated GitHub release page" }
+            require(validPage(address) && visited.add(address)) { "无效或重复的 GitHub 发布页地址" }
             val document = api.get(address)
             val releases = Json.parseToJsonElement(document.body).jsonArray.map { it.jsonObject }
             page = document.next
@@ -43,15 +48,19 @@ class GitHubAndroidUpdates(private val api: PublicReleaseApi = UrlConnectionRele
                     val fields = asset.jsonObject
                     fields["name"]!!.jsonPrimitive.content to fields["browser_download_url"]!!.jsonPrimitive.content
                 } ?: continue
-                val filename = "Memoize-$name.apk"
+                val filename = when {
+                    "MemoizeEx-$name.apk" in assets -> "MemoizeEx-$name.apk"
+                    "Memoize-$name.apk" in assets -> "Memoize-$name.apk"
+                    else -> continue
+                }
                 val apk = assets[filename] ?: continue
                 val manifest = assets["release.json"] ?: continue
-                require(validAsset(apk, tag, filename) && validAsset(manifest, tag, "release.json")) { "Invalid Android release asset origin" }
+                require(validAsset(apk, tag, filename) && validAsset(manifest, tag, "release.json")) { "无效的 Android 发布资源来源" }
                 val metadata = Json.parseToJsonElement(api.get(manifest).body).jsonObject
                 val code = metadata["version_code"]?.jsonPrimitive?.intOrNull ?: continue
                 val sha = metadata["assets"]?.jsonObject?.get(filename)?.jsonPrimitive?.contentOrNull.orEmpty()
                 if (metadata["schema"]?.jsonPrimitive?.intOrNull != 1 ||
-                    metadata["repository"]?.jsonPrimitive?.contentOrNull != "bgwastu/memoize" ||
+                    metadata["repository"]?.jsonPrimitive?.contentOrNull != repository ||
                     metadata["platform"]?.jsonPrimitive?.contentOrNull != "android" ||
                     metadata["tag"]?.jsonPrimitive?.contentOrNull != tag ||
                     metadata["version_name"]?.jsonPrimitive?.contentOrNull != name ||
@@ -75,17 +84,18 @@ class GitHubAndroidUpdates(private val api: PublicReleaseApi = UrlConnectionRele
 
     private fun validPage(address: String): Boolean = URI(address).let {
         it.scheme == "https" && it.host == "api.github.com" && it.userInfo == null && it.port == -1 &&
-            it.path == "/repos/bgwastu/memoize/releases" && it.fragment == null
+            it.path == "/repos/$repository/releases" && it.fragment == null
     }
 
     private fun validAsset(address: String, tag: String, filename: String): Boolean = URI(address).let {
         it.scheme == "https" && it.host == "github.com" && it.userInfo == null && it.port == -1 &&
-            it.path == "/bgwastu/memoize/releases/download/$tag/$filename" && it.query == null && it.fragment == null
+            it.path == "/$repository/releases/download/$tag/$filename" && it.query == null && it.fragment == null
     }
 
     companion object {
         private val releaseTag = Regex("(?:android/)?v([0-9]+\\.[0-9]+\\.[0-9]+)")
-        const val start = "https://api.github.com/repos/bgwastu/memoize/releases?per_page=100"
+        const val DEFAULT_REPOSITORY = "tongfei11/MemoizeEx"
+        const val start = "https://api.github.com/repos/$DEFAULT_REPOSITORY/releases?per_page=100"
     }
 }
 
@@ -95,21 +105,21 @@ class UrlConnectionReleaseApi : PublicReleaseApi {
         repeat(6) {
             require(current.scheme == "https" && current.userInfo == null && current.port == -1 &&
                 current.host in setOf("api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")) {
-                "Invalid public release origin"
+                "无效的更新发布源"
             }
             val connection = current.toURL().openConnection() as java.net.HttpURLConnection
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 10_000
             connection.readTimeout = 20_000
-            connection.setRequestProperty("User-Agent", "Memoize-Android")
+            connection.setRequestProperty("User-Agent", "MemoizeEx-Android")
             connection.setRequestProperty("Accept", "application/vnd.github+json")
             try {
                 if (connection.responseCode in 300..399) {
-                    current = current.resolve(connection.getHeaderField("Location") ?: error("Release redirect has no destination"))
+                    current = current.resolve(connection.getHeaderField("Location") ?: error("更新重定向缺少目标地址"))
                 } else {
-                    check(connection.responseCode == 200) { "GitHub update request failed (${connection.responseCode})" }
+                    check(connection.responseCode == 200) { "检查 GitHub 更新失败（HTTP ${connection.responseCode}）" }
                     val bytes = connection.inputStream.use { input ->
-                        input.readNBytes(8 * 1024 * 1024 + 1).also { check(it.size <= 8 * 1024 * 1024) { "Release response is too large" } }
+                        input.readNBytes(8 * 1024 * 1024 + 1).also { check(it.size <= 8 * 1024 * 1024) { "发布信息响应过大" } }
                     }
                     val next = connection.getHeaderField("Link")?.split(',')?.firstNotNullOfOrNull { link ->
                         Regex("<([^>]+)>;\\s*rel=\"next\"").find(link)?.groupValues?.get(1)
@@ -120,6 +130,6 @@ class UrlConnectionReleaseApi : PublicReleaseApi {
                 connection.disconnect()
             }
         }
-        error("Too many public release redirects")
+        error("更新重定向次数过多")
     }
 }

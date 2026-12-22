@@ -8,6 +8,7 @@ import android.content.ActivityNotFoundException
 import android.app.Activity
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -39,24 +40,32 @@ class MemoizeAttachmentService(
 
     override suspend fun import(repository: NoteRepository, noteId: String, uri: Uri): NoteAttachment = withContext(Dispatchers.IO) {
         try {
-            require(uri.scheme == ContentResolver.SCHEME_CONTENT) { "Select a file using the photo or document picker." }
+            require(uri.scheme == ContentResolver.SCHEME_CONTENT) { "暂不支持此文件来源，仅支持系统内容共享（content://）。" }
             val resolver = context.contentResolver
-            var expectedSize: Long? = null
-            val filename = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (cursor.moveToFirst() && sizeColumn >= 0 && !cursor.isNull(sizeColumn)) {
-                    expectedSize = cursor.getLong(sizeColumn).takeIf { it >= 0 }
-                }
-                val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (cursor.moveToFirst() && column >= 0 && !cursor.isNull(column)) cursor.getString(column) else null
-            }?.takeIf { it.isNotEmpty() } ?: uri.lastPathSegment?.takeIf { it.isNotEmpty() } ?: "attachment"
-            val mimeType = resolver.getType(uri)?.takeIf { it.isNotEmpty() } ?: "application/octet-stream"
+            val (queriedName, expectedSize) = try {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                    if (!cursor.moveToFirst()) return@use null to null
+                    val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val parsedSize = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) {
+                        cursor.getLong(sizeColumn).takeIf { it >= 0 }
+                    } else null
+                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val parsedName = if (column >= 0 && !cursor.isNull(column)) cursor.getString(column) else null
+                    parsedName to parsedSize
+                } ?: (null to null)
+            } catch (_: UnsupportedOperationException) {
+                null to null
+            }
+            val filename = queriedName?.takeIf { it.isNotEmpty() } ?: uri.lastPathSegment?.takeIf { it.isNotEmpty() } ?: "attachment"
+            val mimeType = resolver.getType(uri)?.takeIf { it.isNotBlank() }
+                ?: inferMimeTypeFromFilename(filename)
+                ?: "application/octet-stream"
             val id = UUID.randomUUID().toString().lowercase()
             val temporary = File.createTempFile(".import-", ".partial", repository.originalsDirectory)
             val original = File(repository.originalsDirectory, id)
             var associated = false
             try {
-                val size = requireNotNull(resolver.openInputStream(uri)) { "The selected file could not be opened." }.use { input ->
+                val size = requireNotNull(resolver.openInputStream(uri)) { "无法打开所选文件。" }.use { input ->
                     FileOutputStream(temporary).use { output ->
                         val buffer = ByteArray(65_536)
                         var count = 0L
@@ -73,7 +82,7 @@ class MemoizeAttachmentService(
                     }
                 }
                 if (expectedSize != null && size < expectedSize) {
-                    throw IOException("The selected file ended before copying finished. Select it again.")
+                    throw IOException("所选文件在复制完成前中断，请重新选择。")
                 }
                 currentCoroutineContext().ensureActive()
                 Files.move(temporary.toPath(), original.toPath(), StandardCopyOption.ATOMIC_MOVE)
@@ -93,9 +102,9 @@ class MemoizeAttachmentService(
                 if (!associated) original.delete()
             }
         } catch (error: IOException) {
-            throw IOException("This file could not be saved on this device. Check available storage and select it again.", error)
+            throw IOException("无法将文件保存到本设备，请检查可用存储空间后重试。", error)
         } catch (error: SecurityException) {
-            throw IOException("Access to this file expired. Select it again using the photo or file picker.", error)
+            throw IOException("文件访问权限已过期，请重新选择该文件。", error)
         }
     }
 
@@ -107,14 +116,14 @@ class MemoizeAttachmentService(
                     val cached = repository.cachedAttachmentFile(attachment.id)
                     if (!cached.isFile || cached.length() != attachment.size) {
                         require(attachment.uploaded || attachment.remoteName != null) {
-                            "The original is not available on this device. Select the file again to attach it."
+                            "本设备上找不到原始文件，请重新选择文件添加。"
                         }
                         repository.cacheDirectory.mkdirs()
                         val temporary = File.createTempFile(".download-", ".partial", repository.cacheDirectory)
                         try {
                             download(repository, attachment, temporary)
                             if (!temporary.isFile || (attachment.size > 0L && temporary.length() < attachment.size)) {
-                                throw IOException("The file download did not finish. Try opening it again.")
+                                throw IOException("文件下载未完成，请重新打开尝试。")
                             }
                             currentCoroutineContext().ensureActive()
                             FileOutputStream(temporary, true).use { it.fd.sync() }
@@ -124,7 +133,7 @@ class MemoizeAttachmentService(
                     }
                     if (kept.uploaded) cached else {
                         repository.keepAttachmentOriginal(kept).localPath?.let(::File)
-                            ?: throw IOException("This file could not be kept for upload. Check available storage and try again.")
+                            ?: throw IOException("无法保留该文件用于上传，请检查存储空间后重试。")
                     }
                 }
             if (available.parentFile?.canonicalFile == repository.cacheDirectory.canonicalFile) {
@@ -142,7 +151,7 @@ class MemoizeAttachmentService(
             if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             try { context.startActivity(intent) }
             catch (error: ActivityNotFoundException) {
-                throw IOException("No installed app can open this file. Install an app that supports ${attachment.mimeType}.", error)
+                throw IOException("设备上没有可打开此类文件（${attachment.mimeType}）的应用。", error)
             }
         }
     }
@@ -171,5 +180,14 @@ class MemoizeAttachmentService(
             if (path == pinnedPath || path in protected || path in heldPaths || known[path] != size) continue
             if (entry.delete()) bytes -= size
         }
+    }
+}
+
+private fun inferMimeTypeFromFilename(filename: String): String? {
+    val extension = filename.substringAfterLast('.', "").lowercase()
+    if (extension.isEmpty()) return null
+    return when (extension) {
+        "md", "markdown" -> "text/markdown"
+        else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
     }
 }

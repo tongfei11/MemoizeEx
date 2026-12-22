@@ -1,11 +1,12 @@
 package net.wastu.memoize.ui
 
-import androidx.core.net.toUri
 import androidx.core.graphics.withTranslation
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.Parcel
 import android.text.Editable
@@ -20,6 +21,7 @@ import android.text.TextWatcher
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.LeadingMarginSpan
+import android.text.style.ReplacementSpan
 import android.text.style.StyleSpan
 import android.text.style.UnderlineSpan
 import android.text.style.MetricAffectingSpan
@@ -60,6 +62,7 @@ import net.wastu.memoize.data.EditSnapshot
 import net.wastu.memoize.data.Note
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 /** Immutable observation of one authoritative native buffer, not a second editor state. */
 internal class NativeSourceState(note: Note, selection: TextRange) {
@@ -119,6 +122,7 @@ internal class NativeSourceState(note: Note, selection: TextRange) {
     fun format(format: SourceFormat) { view?.format(format) }
     fun formatBlock(format: SourceBlockFormat) { view?.formatBlock(format) }
     fun finishComposition() { view?.finishComposition() }
+    fun edit(edit: SourceEdit): Boolean = view?.applyEdit(edit) == true
     fun replace(content: String, range: TextRange, remote: Boolean = false): Boolean = view?.replaceSource(content, range, remote) == true
     /** Accept committed input only through the authoritative native buffer. */
     suspend fun acceptIncoming(note: Note, session: EditorSession) {
@@ -148,6 +152,12 @@ internal data class SourcePresentation(val size: Float, val lineHeight: Float, v
 
 internal fun sourceTypeface(): Typeface = Typeface.create(Typeface.DEFAULT, 400, false)
 
+/** Hides Markdown link syntax and destination URL visually without altering the editable buffer. */
+internal class HiddenSyntaxSpan : ReplacementSpan() {
+    override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int = 0
+    override fun draw(canvas: Canvas, text: CharSequence?, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: Paint) = Unit
+}
+
 /** A normal StyleSpan cannot remove bold/italic inherited from an enclosing Markdown range. */
 internal class SourceSyntaxSpan : MetricAffectingSpan() {
     override fun updateDrawState(paint: TextPaint) = resetEmphasis(paint)
@@ -172,7 +182,12 @@ internal fun sourceStyleSpans(style: SourceStyle, palette: SourcePalette): List<
 }
 
 @Composable
-internal fun NativeSourceField(state: NativeSourceState, enabled: Boolean, modifier: Modifier) {
+internal fun NativeSourceField(
+    state: NativeSourceState,
+    enabled: Boolean,
+    modifier: Modifier,
+    onLinkClick: ((LinkTapInfo) -> Unit)? = null,
+) {
     val type = MaterialTheme.typography.bodyLarge
     val colors = MaterialTheme.colorScheme
     val selection = LocalTextSelectionColors.current
@@ -184,10 +199,11 @@ internal fun NativeSourceField(state: NativeSourceState, enabled: Boolean, modif
             // Compose gives interop children WRAP_CONTENT params. TextView then requests layout on every
             // span change, and each remeasure brings the cursor back into view, undoing the user's scroll.
             view.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            view.onLinkClick = onLinkClick
             state.attach(view); view.present(presentation)
         }
     }, onRelease = state::detach,
-        update = { view -> view.isEnabled = enabled; view.present(presentation) })
+        update = { view -> view.isEnabled = enabled; view.onLinkClick = onLinkClick; view.present(presentation) })
 }
 
 /** Native input, selection, magnifier and viewport; app commands share one range-delta history. */
@@ -225,6 +241,7 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
 
     var onCharactersChanged: (() -> Unit)? = null
     var onFirstLayout: ((TextRange) -> Unit)? = null
+    var onLinkClick: ((LinkTapInfo) -> Unit)? = null
     private var firstScroll: Int? = null
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
@@ -251,6 +268,7 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
     private var presentation: SourcePresentation? = null
     private var styled: Pair<DisplayStyles, SourcePalette>? = null
     private var styledSelection: TextRange? = null
+    private var styledComposing: TextRange? = null
     private data class Change(val start: Int, val removed: String, var inserted: String = "", val continueOnNewline: Boolean)
     private val changes = ArrayDeque<Change>()
     private var watched: Editable? = null
@@ -291,8 +309,8 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
             android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or android.text.InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
         gravity = android.view.Gravity.TOP or android.view.Gravity.START
         setBackgroundColor(Color.TRANSPARENT)
-        setStyleShortcutsEnabled(false)
-        hint = "Write a note…"
+        if (Build.VERSION.SDK_INT >= 36) setStyleShortcutsEnabled(false)
+        hint = "记点什么…"
         val density = resources.displayMetrics.density
         setPadding((20 * density).toInt(), (12 * density).toInt(), (20 * density).toInt(), (12 * density).toInt())
         setEditableFactory(object : Editable.Factory() {
@@ -326,7 +344,9 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
                 if (restoreWrappedLayout) {
                     restoreWrappedLayout = false
                     setHorizontallyScrolling(false)
-                    boundsWidthBeforeFallback?.let { setUseBoundsForWidth(it) }
+                    if (Build.VERSION.SDK_INT >= 35) {
+                        boundsWidthBeforeFallback?.let { setUseBoundsForWidth(it) }
+                    }
                     boundsWidthBeforeFallback = null
                     scrollTo(0, scrollY)
                 }
@@ -376,7 +396,7 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
         start: Int, end: Int, replaceEnd: Int) {
         val wide = hasLongLayoutContext(destination, replaceStart, incoming, start, end, replaceEnd)
         restoreWrappedLayout = !wide && (isHorizontallyScrollable || boundsWidthBeforeFallback != null)
-        if (wide) {
+        if (wide && Build.VERSION.SDK_INT >= 35) {
             if (boundsWidthBeforeFallback == null) boundsWidthBeforeFallback = getUseBoundsForWidth()
             // Long emoji contexts repeatedly reshape glyph bounds in the native line
             // breaker. Advance widths avoid that work without changing the Editable.
@@ -439,6 +459,7 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
         ready = false
         observe = null
         onCharactersChanged = null
+        onLinkClick = null
         currentConnection = null
         watched?.removeSpan(spanObserver)
         watched = null
@@ -465,7 +486,7 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
         val composition = composing()
         // Rebuild derived drawing spans only after native input has settled.
         // Never disturb an active batch or composing buffer to reveal punctuation.
-        if (!nativeBatch && composition == null && styledSelection != range()) {
+        if (!nativeBatch && composition == null && (styledSelection != range() || styledComposing != composition)) {
             styled?.let { style(it.first, it.second) }
         }
         if (!replaying && !nativeBatch) history.finish(range(), composition != null)
@@ -532,6 +553,7 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
             override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int) = operation(EditKind.TYPING) {
                 super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
             }
+            @androidx.annotation.RequiresApi(34)
             override fun replaceText(start: Int, end: Int, text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?) =
                 operation(EditKind.TYPING) { super.replaceText(start, end, text, newCursorPosition, textAttribute) }
             override fun setSelection(start: Int, end: Int): Boolean {
@@ -610,10 +632,10 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
         if (!ready) return
-        if (history.canUndo) info.addAction(AccessibilityNodeInfo.AccessibilityAction(UNDO_ID, "Undo edit"))
-        if (history.canRedo) info.addAction(AccessibilityNodeInfo.AccessibilityAction(REDO_ID, "Redo edit"))
-        if (canCommand() && sourceIndent(revision, range(), false) != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(INDENT_ID, "Indent"))
-        if (canCommand() && sourceIndent(revision, range(), true) != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(OUTDENT_ID, "Outdent"))
+        if (history.canUndo) info.addAction(AccessibilityNodeInfo.AccessibilityAction(UNDO_ID, "撤销编辑"))
+        if (history.canRedo) info.addAction(AccessibilityNodeInfo.AccessibilityAction(REDO_ID, "重做编辑"))
+        if (canCommand() && sourceIndent(revision, range(), false) != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(INDENT_ID, "增加缩进"))
+        if (canCommand() && sourceIndent(revision, range(), true) != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(OUTDENT_ID, "减少缩进"))
     }
 
     private fun canReplaceSource() = ready && idle() && composing() == null
@@ -634,6 +656,11 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
     fun indent(outdent: Boolean) { if (canCommand()) sourceIndent(revision, range(), outdent)?.let(::command) }
     fun format(format: SourceFormat) { if (canCommand()) formatSourceAtSelection(revision, range(), format)?.let(::command) }
     fun formatBlock(format: SourceBlockFormat) { if (canCommand()) formatBlocks(revision, range(), format)?.let(::command) }
+    fun applyEdit(edit: SourceEdit): Boolean {
+        if (!canCommand()) return false
+        command(edit)
+        return true
+    }
     private fun command(edit: SourceEdit, before: () -> Unit = {}) {
         if (!canCommand()) return
         operation(EditKind.COMMAND) {
@@ -694,7 +721,11 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
         presentation = value
         typeface = sourceTypeface()
         setTextSize(TypedValue.COMPLEX_UNIT_SP, value.size)
-        setLineHeight(TypedValue.COMPLEX_UNIT_SP, value.lineHeight)
+        if (Build.VERSION.SDK_INT >= 34) {
+            setLineHeight(TypedValue.COMPLEX_UNIT_SP, value.lineHeight)
+        } else {
+            setLineHeight(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value.lineHeight, resources.displayMetrics).roundToInt())
+        }
         letterSpacing = value.letterSpacing
         setTextColor(value.text); setHintTextColor(value.hint); highlightColor = value.selection
         textCursorDrawable?.mutate()?.let { it.setTint(value.primary); setTextCursorDrawable(it) }
@@ -717,7 +748,8 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
      * retained span is re-added only when a changed span overlaps it, which keeps Markdown layering.
      */
     fun style(display: DisplayStyles, palette: SourcePalette) {
-        if (display.input !== revision || (styled == (display to palette) && styledSelection == range())) return
+        val currentComp = composing()
+        if (display.input !== revision || (styled == (display to palette) && styledSelection == range() && styledComposing == currentComp)) return
         val body = text ?: return
         // Spans leaving the window above the viewport rewrap their paragraphs; keep the top line still.
         val anchor = layout?.takeIf { scrollY > 0 }?.let { result ->
@@ -730,15 +762,49 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
                 derivedKeyed.values.forEach { spans -> spans.forEach(body::removeSpan) }
             }
             val wanted = LinkedHashMap<DerivedKey, () -> List<Any>>()
+            val selMin = if (selectionStart >= 0 && selectionEnd >= 0) minOf(selectionStart, selectionEnd) else -1
+            val selMax = if (selectionStart >= 0 && selectionEnd >= 0) maxOf(selectionStart, selectionEnd) else -1
+            val comp = composing()
+            val searchRanges = display.ranges.filter { it.style == SourceStyle.SEARCH }.map { it.range }
+            val hiddenLinks = display.linkDisplays.filter { link ->
+                val composingInside = comp != null && comp.min < link.fullRange.end && comp.max > link.fullRange.start
+                val searchInsideHidden = searchRanges.any { s ->
+                    link.hiddenRanges.any { h -> s.start < h.end && s.end > h.start }
+                }
+                val selectionInsideHidden = selMin >= 0 && link.hiddenRanges.any { h ->
+                    if (selMin == selMax) selMin > h.start && selMin < h.end
+                    else selMin < h.end && selMax > h.start
+                }
+                !composingInside && !searchInsideHidden && !selectionInsideHidden
+            }
+            val hiddenLinksByFullRange = hiddenLinks.associateBy { it.fullRange }
+            val hiddenRanges = hiddenLinks.flatMap { it.hiddenRanges }
+            fun insideHidden(start: Int, end: Int): Boolean =
+                hiddenRanges.any { h -> start >= h.start && end <= h.end }
             for (styledRange in display.ranges) {
                 val range = styledRange.range
+                if (styledRange.style == SourceStyle.LINK) {
+                    val hiddenLink = hiddenLinksByFullRange[range]
+                    if (hiddenLink != null) {
+                        val label = hiddenLink.labelRange
+                        if (label.start < label.end) {
+                            wanted.getOrPut(DerivedKey(label.start, label.end, SourceStyle.LINK)) { { sourceStyleSpans(SourceStyle.LINK, palette) } }
+                        }
+                        continue
+                    }
+                }
                 if (styledRange.style == SourceStyle.SYNTAX) {
-                    val nearby = selectionStart >= 0 && selectionEnd >= 0 &&
-                        minOf(selectionStart, selectionEnd) <= range.end && maxOf(selectionStart, selectionEnd) >= range.start
+                    if (insideHidden(range.start, range.end)) continue
+                    val nearby = selMin >= 0 && selMin <= range.end && selMax >= range.start
                     wanted.getOrPut(DerivedKey(range.start, range.end, styledRange.style, if (nearby) 1 else 0)) {
                         { listOf(ForegroundColorSpan(if (nearby) palette.activeSyntax else palette.syntax), SourceSyntaxSpan()) }
                     }
                 } else wanted.getOrPut(DerivedKey(range.start, range.end, styledRange.style)) { { sourceStyleSpans(styledRange.style, palette) } }
+            }
+            for (hidden in hiddenRanges) {
+                if (hidden.start < hidden.end) {
+                    wanted.getOrPut(DerivedKey(hidden.start, hidden.end, "hiddenLink")) { { listOf(HiddenSyntaxSpan()) } }
+                }
             }
             val margins = display.lists.map { paragraph ->
                 // Native measurement includes the current font, letter spacing and tab stops.
@@ -765,6 +831,7 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
             derivedKeyed = next
             styled = display to palette
             styledSelection = range()
+            styledComposing = currentComp
         } finally { decorating = false }
         val result = layout
         if (anchor != null && result != null && anchor.first <= body.length) {
@@ -963,9 +1030,16 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
                                         return true
                                     }
                                 }
-                                val link = styled?.first?.let { findLinkAt(it, offset) }
+                                val link = styled?.first?.let { findLinkHitAt(it, offset) }
                                 if (link != null) {
-                                    openLink(link.first)
+                                    val handler = onLinkClick
+                                    if (handler != null) {
+                                        val loc = IntArray(2)
+                                        getLocationInWindow(loc)
+                                        handler(LinkTapInfo(link, loc[0] + event.x, loc[1] + event.y))
+                                    } else {
+                                        openUrlInBrowser(context, link.url)
+                                    }
                                     return true
                                 }
                             }
@@ -989,14 +1063,6 @@ internal class NativeSourceView @JvmOverloads constructor(context: Context, attr
         val prefix = listPrefixLength(revision, start)
         return if (start == revision.lastIndexOf('\n', start - 1) + 1 && prefix != null && offset <= start + prefix &&
             listIndent(revision, TextRange(offset), false) != null) ListDrag(revision, offset, x, y, time) else null
-    }
-    private fun openLink(url: String) {
-        try {
-            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, url.toUri()).apply {
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        } catch (_: Exception) {}
     }
     private companion object {
         const val FORMAT_ID = 0x010f0010

@@ -47,6 +47,7 @@ internal data class NoteEntity(
     @ColumnInfo(defaultValue = "NULL") val problemCode: String? = null,
     @ColumnInfo(defaultValue = "0") val pinned: Boolean = false,
     @ColumnInfo(defaultValue = "NULL") val locationJson: String? = null,
+    @ColumnInfo(defaultValue = "NULL") val space: String? = null,
 )
 
 /** A Room projection keeps list reads independent of potentially large sync snapshots. */
@@ -66,6 +67,27 @@ internal data class NotePreviewRow(
     val problemCode: String?,
     val pinned: Boolean = false,
     val locationJson: String? = null,
+    val space: String? = null,
+)
+
+@Entity(tableName = "spaces", primaryKeys = ["account", "name"])
+internal data class SpaceEntity(
+    val account: String,
+    val name: String,
+    val title: String,
+    val description: String = "",
+    val icon: String = "",
+    val currentUserRole: String = "",
+)
+
+@Entity(tableName = "views", primaryKeys = ["account", "name"])
+internal data class ViewEntity(
+    val account: String,
+    val name: String,
+    val title: String,
+    val filter: String,
+    val icon: String = "",
+    val sortOrder: Int = 0,
 )
 
 @Entity(tableName = "pending_operations", primaryKeys = ["account", "noteId"])
@@ -106,7 +128,7 @@ internal interface NoteDao {
     suspend fun remote(account: String, name: String): NoteEntity?
     @Query("SELECT * FROM notes WHERE account = :account ORDER BY createdAt DESC, id ASC")
     suspend fun all(account: String): List<NoteEntity>
-    @Query("SELECT account, id, content, searchContent, createdAt, updatedAt, state, visibility, remoteName, error, attachmentsJson, tagsJson, problemCode, pinned, locationJson FROM notes WHERE account = :account AND deleteAfter IS NULL AND state = :state ORDER BY pinned DESC, createdAt DESC, id ASC")
+    @Query("SELECT account, id, content, searchContent, createdAt, updatedAt, state, visibility, remoteName, error, attachmentsJson, tagsJson, problemCode, pinned, locationJson, space FROM notes WHERE account = :account AND deleteAfter IS NULL AND state = :state ORDER BY pinned DESC, createdAt DESC, id ASC")
     suspend fun previews(account: String, state: String): List<NotePreviewRow>
     @Query("SELECT tagsJson FROM notes WHERE account = :account AND deleteAfter IS NULL")
     suspend fun tagRows(account: String): List<String>
@@ -135,6 +157,10 @@ internal interface NoteDao {
     @Upsert suspend fun putRecovery(recovery: RecoveryEntity)
     @Query("SELECT * FROM recovery_revisions WHERE account = :account AND noteId = :id ORDER BY savedAt DESC, id ASC")
     suspend fun recovery(account: String, id: String): List<RecoveryEntity>
+    @Query("SELECT DISTINCT noteId FROM recovery_revisions WHERE account = :account")
+    suspend fun recoveryNoteIds(account: String): List<String>
+    @Query("DELETE FROM recovery_revisions WHERE account = :account AND id = :id")
+    suspend fun deleteRecovery(account: String, id: String)
     @Upsert suspend fun putMetadata(value: MetadataEntity)
     @Query("SELECT value FROM metadata WHERE account = :account AND `key` = :key")
     suspend fun metadata(account: String, key: String): String?
@@ -143,11 +169,30 @@ internal interface NoteDao {
     suspend fun cleanup(account: String): List<AttachmentCleanupEntity>
     @Query("DELETE FROM attachment_cleanup WHERE account = :account AND id = :id")
     suspend fun deleteCleanup(account: String, id: String)
+    @Query("SELECT * FROM spaces WHERE account = :account ORDER BY title COLLATE NOCASE ASC, name ASC")
+    suspend fun spaces(account: String): List<SpaceEntity>
+    @Query("SELECT * FROM spaces WHERE account = :account ORDER BY title COLLATE NOCASE ASC, name ASC")
+    fun observeSpaces(account: String): Flow<List<SpaceEntity>>
+    @Upsert suspend fun putSpace(space: SpaceEntity)
+    @Upsert suspend fun putSpaces(spaces: List<SpaceEntity>)
+    @Query("DELETE FROM spaces WHERE account = :account")
+    suspend fun clearSpaces(account: String)
+    @Query("DELETE FROM spaces WHERE account = :account AND name NOT IN (:names)")
+    suspend fun deleteSpacesNotIn(account: String, names: List<String>)
+    @Query("SELECT * FROM views WHERE account = :account ORDER BY sortOrder ASC, title COLLATE NOCASE ASC, name ASC")
+    suspend fun views(account: String): List<ViewEntity>
+    @Query("SELECT * FROM views WHERE account = :account ORDER BY sortOrder ASC, title COLLATE NOCASE ASC, name ASC")
+    fun observeViews(account: String): Flow<List<ViewEntity>>
+    @Upsert suspend fun putViews(views: List<ViewEntity>)
+    @Query("DELETE FROM views WHERE account = :account")
+    suspend fun clearViews(account: String)
+    @Query("DELETE FROM views WHERE account = :account AND name NOT IN (:names)")
+    suspend fun deleteViewsNotIn(account: String, names: List<String>)
 }
 
 @Database(
-    entities = [NoteEntity::class, PendingEntity::class, RecoveryEntity::class, MetadataEntity::class, AttachmentCleanupEntity::class],
-    version = 4, exportSchema = true,
+    entities = [NoteEntity::class, PendingEntity::class, RecoveryEntity::class, MetadataEntity::class, AttachmentCleanupEntity::class, SpaceEntity::class, ViewEntity::class],
+    version = 6, exportSchema = true,
 )
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun notes(): NoteDao
@@ -177,6 +222,17 @@ internal abstract class NoteDatabase : RoomDatabase() {
                 object : Migration(3, 4) {
                     override fun migrate(connection: SQLiteConnection) {
                         connection.exec("ALTER TABLE notes ADD COLUMN locationJson TEXT DEFAULT NULL")
+                    }
+                },
+                object : Migration(4, 5) {
+                    override fun migrate(connection: SQLiteConnection) {
+                        connection.exec("ALTER TABLE notes ADD COLUMN space TEXT DEFAULT NULL")
+                        connection.exec("CREATE TABLE IF NOT EXISTS `spaces` (`account` TEXT NOT NULL, `name` TEXT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `icon` TEXT NOT NULL, `currentUserRole` TEXT NOT NULL, PRIMARY KEY(`account`, `name`))")
+                    }
+                },
+                object : Migration(5, 6) {
+                    override fun migrate(connection: SQLiteConnection) {
+                        connection.exec("CREATE TABLE IF NOT EXISTS `views` (`account` TEXT NOT NULL, `name` TEXT NOT NULL, `title` TEXT NOT NULL, `filter` TEXT NOT NULL, `icon` TEXT NOT NULL, `sortOrder` INTEGER NOT NULL, PRIMARY KEY(`account`, `name`))")
                     }
                 }
             )

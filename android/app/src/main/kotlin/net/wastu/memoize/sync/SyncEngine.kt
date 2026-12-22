@@ -67,6 +67,10 @@ class SyncEngine(
     }
 
     private suspend fun performPass() {
+        val spaces = api.listSpaces()
+        notes.replaceSpaces(spaces)
+        val views = api.listViews()
+        notes.replaceViews(views)
         val remote = api.list() // Neither partial pages nor a failed ARCHIVED list can infer deletion.
         remote.forEach { currentCoroutineContext().ensureActive(); notes.applyRemote(it) }
         val names = remote.mapNotNull { it.remoteName }.toSet()
@@ -100,7 +104,7 @@ class SyncEngine(
                 }
                 for (file in current.attachments.filter { !it.uploaded }) {
                     val original = durableOriginal(file)
-                    val uploaded = api.upload(file, original).copy(localPath = original.absolutePath)
+                    val uploaded = api.upload(file, original).copy(localPath = original.absolutePath, size = original.length())
                     notes.updateAttachment(current.id, file.id, uploaded)
                 }
                 val sent = notes.beginSendIfUnchanged(current.id, current.revision) ?: continue
@@ -111,7 +115,7 @@ class SyncEngine(
             catch (error: Exception) {
                 val failure = classifyFailure(error, operation.attempts)
                 if (notes.get(operation.noteId) != null) notes.recordFailure(operation.noteId,
-                    error.message ?: "Sync could not finish. Saved work remains on this device.", failure.retryAt, failure.attempts)
+                    error.message ?: "同步未能完成，已保存的内容仍保留在本设备。", failure.retryAt, failure.attempts)
                 if (failure.haltPass) throw error
                 if (failure.retryable) transient = error
             }
@@ -143,7 +147,7 @@ class SyncEngine(
             catch (error: Exception) {
                 val failure = classifyFailure(error, cleanup.attempts)
                 notes.recordAttachmentCleanupFailure(cleanup.attachment.id,
-                    error.message ?: "File cleanup could not finish. Recovery originals remain on this device.",
+                    error.message ?: "文件清理未能完成，原始文件仍保留在本设备。",
                     failure.retryAt, failure.attempts)
                 if (failure.haltPass) throw error
                 if (failure.retryable) transient = error

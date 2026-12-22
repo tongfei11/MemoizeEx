@@ -24,10 +24,10 @@ import java.io.File
 @Composable
 internal fun NoteSelectionBar(count: Int, busy: Boolean, onClose: () -> Unit, onSelectAll: () -> Unit) {
     TopAppBar(modifier = Modifier.testTag("note-selection-bar"),
-        title = { Text("$count selected", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        title = { Text("已选 $count 项", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
-        navigationIcon = { IconAction(R.drawable.ic_close, "Exit selection", !busy, onClose) },
-        actions = { TextButton(onClick = onSelectAll, enabled = !busy) { Text("Select all") } })
+        navigationIcon = { IconAction(R.drawable.ic_close, "退出多选", !busy, onClose) },
+        actions = { TextButton(onClick = onSelectAll, enabled = !busy) { Text("全选") } })
 }
 
 /** Batch actions float above the notes so the grid keeps its full height while selecting. */
@@ -40,12 +40,12 @@ internal fun NoteSelectionToolbar(count: Int, busy: Boolean, archived: Boolean, 
     HorizontalFloatingToolbar(expanded = true, modifier = Modifier.testTag("note-selection-toolbar"),
         colors = FloatingToolbarDefaults.vibrantFloatingToolbarColors()) {
         if (busy) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { LoadingIndicator(Modifier.size(36.dp)) }
-        else IconAction(if (pinned) R.drawable.ic_pin_off else R.drawable.ic_pin, if (pinned) "Unpin selected notes" else "Pin selected notes", enabled, onTogglePin)
-        IconAction(R.drawable.ic_archive, if (archived) "Unarchive selected notes" else "Archive selected notes", enabled, onArchive)
-        IconAction(R.drawable.ic_share, "Share selected notes", enabled, onShare)
-        IconAction(R.drawable.ic_delete, "Delete selected notes", enabled, onDelete)
+        else IconAction(if (pinned) R.drawable.ic_pin_off else R.drawable.ic_pin, if (pinned) "取消置顶所选笔记" else "置顶所选笔记", enabled, onTogglePin)
+        IconAction(R.drawable.ic_archive, if (archived) "取消归档所选笔记" else "归档所选笔记", enabled, onArchive)
+        IconAction(R.drawable.ic_share, "分享所选笔记", enabled, onShare)
+        IconAction(R.drawable.ic_delete, "删除所选笔记", enabled, onDelete)
         Box {
-            IconAction(R.drawable.ic_more, "Selection actions", !busy) { menu = true }
+            IconAction(R.drawable.ic_more, "更多操作", !busy) { menu = true }
             DropdownMenu(
                 expanded = menu,
                 onDismissRequest = { menu = false },
@@ -54,12 +54,12 @@ internal fun NoteSelectionToolbar(count: Int, busy: Boolean, archived: Boolean, 
                 containerColor = MaterialTheme.colorScheme.surfaceContainer,
             ) {
                 DropdownMenuItem(
-                    text = { Text("Sort and filter") },
+                    text = { Text("排序与筛选") },
                     leadingIcon = { AppIcon(R.drawable.ic_filter) },
                     onClick = { menu = false; onFilters() }
                 )
                 DropdownMenuItem(
-                    text = { Text("Clear selection") },
+                    text = { Text("清除选择") },
                     leadingIcon = { AppIcon(R.drawable.ic_close) },
                     enabled = count > 0,
                     onClick = { menu = false; onClear() }
@@ -92,8 +92,8 @@ internal suspend fun shareSelectedNotes(context: Context, notes: List<Note>) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.attachments", file, "Memoize notes.md")
         send.type = "text/markdown"
         send.putExtra(Intent.EXTRA_STREAM, uri)
-        send.clipData = android.content.ClipData.newRawUri("Selected notes", uri)
+        send.clipData = android.content.ClipData.newRawUri("已选笔记", uri)
         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    context.startActivity(Intent.createChooser(send, "Share selected notes"))
+    context.startActivity(Intent.createChooser(send, "分享所选笔记"))
 }

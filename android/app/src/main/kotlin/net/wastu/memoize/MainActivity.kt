@@ -1,6 +1,7 @@
 package net.wastu.memoize
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,7 +15,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import net.wastu.memoize.ui.MemoizeApp
 import net.wastu.memoize.ui.MemoizeTheme
 
-data class OpenRequest(val noteId: String? = null, val create: Boolean = false, val tag: String? = null, val identity: Long = System.nanoTime())
+data class OpenRequest(
+    val noteId: String? = null,
+    val create: Boolean = false,
+    val tag: String? = null,
+    val sharedText: String? = null,
+    val sharedUris: List<Uri> = emptyList(),
+    val shareEmpty: Boolean = false,
+    val identity: Long = System.nanoTime(),
+)
 
 class MainActivity : ComponentActivity() {
     private val requests = MutableStateFlow(OpenRequest())
@@ -41,6 +50,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun request(intent: Intent): OpenRequest {
+        val action = intent.action
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE) {
+            val payload = extractSharePayload(intent)
+            return if (payload != null) {
+                OpenRequest(
+                    sharedText = payload.text,
+                    sharedUris = payload.attachments,
+                )
+            } else {
+                OpenRequest(shareEmpty = true)
+            }
+        }
         val data = intent.data
         val tagFromData = if (data?.scheme == "memoize" && (data.authority == "tag" || data.authority == "create")) {
             data.pathSegments.firstOrNull()
@@ -50,7 +71,7 @@ class MainActivity : ComponentActivity() {
         } else null
         return OpenRequest(
             noteId = intent.getStringExtra(EXTRA_NOTE_ID) ?: noteIdFromData,
-            create = intent.action == ACTION_CREATE_NOTE || intent.getBooleanExtra(EXTRA_CREATE_NOTE, false),
+            create = action == ACTION_CREATE_NOTE || intent.getBooleanExtra(EXTRA_CREATE_NOTE, false),
             tag = intent.getStringExtra(EXTRA_TAG) ?: tagFromData,
         )
     }

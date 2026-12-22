@@ -37,6 +37,7 @@ internal object SnapshotCodec {
         put("state", value.state.name)
         put("visibility", value.visibility.name)
         put("pinned", value.pinned)
+        put("space", value.space)
         value.location?.let { loc ->
             put("location", JSONObject().apply {
                 put("placeholder", loc.placeholder)
@@ -61,6 +62,7 @@ internal object SnapshotCodec {
             NoteVisibility.valueOf(it.getString("visibility")), attachments(it.getJSONArray("attachments").toString()),
             pinned = it.optBoolean("pinned", false),
             location = loc,
+            space = nullable(it, "space"),
         )
     }
     private fun attachment(value: NoteAttachment): JSONObject = JSONObject().apply {

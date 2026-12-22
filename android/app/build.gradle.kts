@@ -13,10 +13,10 @@ android {
 
     defaultConfig {
         applicationId = "net.wastu.memoize"
-        minSdk = 36
+        minSdk = 33
         targetSdk = 37
-        versionCode = providers.gradleProperty("memoizeVersionCode").orElse("1").get().toInt()
-        versionName = providers.gradleProperty("memoizeVersionName").orElse("0.1.0").get()
+        versionCode = providers.gradleProperty("memoizeVersionCode").orElse("6").get().toInt()
+        versionName = providers.gradleProperty("memoizeVersionName").orElse("0.1.6").get()
     }
     signingConfigs {
         val keyPath = providers.environmentVariable("MEMOIZE_ANDROID_KEYSTORE").orNull

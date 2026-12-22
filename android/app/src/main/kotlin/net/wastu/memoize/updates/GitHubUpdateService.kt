@@ -33,12 +33,12 @@ class GitHubUpdateService(private val channel: GitHubAndroidUpdates = GitHubAndr
             val update = channel.find(info.longVersionCode, certificate)
             if (update == null) {
                 _status.value = UpdateStatus.UpToDate()
-                return "Memoize is up to date."
+                return "MemoizeEx 已是最新版本。"
             }
             _status.value = UpdateStatus.Available(update)
-            return "Memoize ${update.versionName} is available."
+            return "发现新版本 MemoizeEx ${update.versionName}。"
         } catch (e: Exception) {
-            val msg = e.message ?: "Unable to check for updates"
+            val msg = e.message ?: "无法检查更新"
             _status.value = UpdateStatus.Error(msg)
             throw e
         }
@@ -65,7 +65,7 @@ class GitHubUpdateService(private val channel: GitHubAndroidUpdates = GitHubAndr
                 install(context)
             }
         } catch (e: Exception) {
-            val msg = e.message ?: "Failed to download update"
+            val msg = e.message ?: "下载更新失败"
             _status.value = UpdateStatus.Error(msg)
             throw e
         }
@@ -88,7 +88,7 @@ class GitHubUpdateService(private val channel: GitHubAndroidUpdates = GitHubAndr
         onProgress: (Float) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val destination = File(updatesDir, "Memoize-${update.versionName}.apk")
+        val destination = File(updatesDir, "MemoizeEx-${update.versionName}.apk")
         val temporary = File.createTempFile(".memoize-update-", ".apk.part", updatesDir)
 
         try {
@@ -100,7 +100,7 @@ class GitHubUpdateService(private val channel: GitHubAndroidUpdates = GitHubAndr
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
                     readTimeout = 30_000
-                    setRequestProperty("User-Agent", "Memoize-Android")
+                    setRequestProperty("User-Agent", "MemoizeEx-Android")
                 }
                 val code = connection.responseCode
                 if (code in 300..399) {

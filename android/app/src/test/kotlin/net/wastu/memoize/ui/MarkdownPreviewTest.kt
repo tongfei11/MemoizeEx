@@ -92,4 +92,22 @@ class MarkdownPreviewTest {
         val foundWww = findLinkAt(display, source.indexOf("memoize"))
         assertEquals("https://www.memoize.net/docs", foundWww?.first)
     }
+
+    @Test fun hashTagsWithoutSpaceAreNotHeadings() = runBlocking {
+        val source = "# 探针工具\n#AI #账号与资源"
+        val display = sourceStyles(source, "", 0, source.length)
+        val headings = display.ranges.filter { it.style == SourceStyle.HEADING }
+        val tags = display.ranges.filter { it.style == SourceStyle.TAG }
+        assertEquals(1, headings.size)
+        assertEquals("# 探针工具", source.substring(headings.single().range.start, headings.single().range.end))
+        assertEquals(listOf("#AI", "#账号与资源"), tags.map { source.substring(it.range.start, it.range.end) })
+    }
+
+    @Test fun bareLinksExcludeCodeAndMarkdownLinks() {
+        val source = "Already [named](https://named.example) and bare https://bare.example and `https://code.example`"
+        val bare = findBareLinks(source)
+        assertEquals(listOf("https://bare.example"), bare.map { it.url })
+        assertEquals("[Hello ［World］](https://bare.example)", formatMarkdownLink("Hello [World]", "https://bare.example"))
+        assertEquals("https://bare.example", formatMarkdownLink("  ", "https://bare.example"))
+    }
 }

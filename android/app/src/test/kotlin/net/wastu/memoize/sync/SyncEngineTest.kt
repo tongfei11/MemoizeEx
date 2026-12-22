@@ -7,8 +7,11 @@ import kotlinx.coroutines.CancellationException
 import net.wastu.memoize.data.EditSnapshot
 import net.wastu.memoize.data.MemoSnapshot
 import net.wastu.memoize.data.NoteAttachment
+import net.wastu.memoize.data.NoteFilter
 import net.wastu.memoize.data.NoteRepository
+import net.wastu.memoize.data.NoteSpace
 import net.wastu.memoize.data.NoteState
+import net.wastu.memoize.data.NoteView
 import net.wastu.memoize.data.NoteVisibility
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -423,6 +426,49 @@ class SyncEngineTest {
         }
     }
 
+    @Test
+    fun spacesAndMemoSpaceAssignmentsSyncBidirectionally() = runTest {
+        withNotes { notes ->
+            val api = FakeMemos().apply {
+                spaces += NoteSpace("spaces/work", "Work", "Work notes", "💼", "ADMIN")
+            }
+            val note = notes.create(space = "spaces/work")
+            notes.saveEdit(note.id, EditSnapshot("Note inside space"))
+            notes.setVisibility(note.id, NoteVisibility.SPACE)
+
+            val engine = SyncEngine(notes, api)
+            engine.synchronizeOnce()
+            assertEquals(listOf("Work"), notes.spaces().map { it.title })
+            assertEquals("spaces/work", api.get(note.id)?.space)
+            assertEquals(NoteVisibility.SPACE, api.get(note.id)?.visibility)
+
+            notes.setSpace(note.id, null)
+            engine.synchronizeOnce()
+            assertEquals(null, api.get(note.id)?.space)
+            assertEquals(NoteVisibility.PRIVATE, api.get(note.id)?.visibility)
+        }
+    }
+
+    @Test
+    fun viewsSyncAndFilterNotesOffline() = runTest {
+        withNotes { notes ->
+            val api = FakeMemos().apply {
+                views += NoteView("users/u1/views/tasks", "待办", "has_incomplete_tasks", "check-check", 0)
+            }
+            val taskNote = notes.create()
+            notes.saveEdit(taskNote.id, EditSnapshot("- [ ] Finish UI"))
+            val plainNote = notes.create()
+            notes.saveEdit(plainNote.id, EditSnapshot("Plain memo"))
+
+            val engine = SyncEngine(notes, api)
+            engine.synchronizeOnce()
+
+            assertEquals(listOf("待办"), notes.views().map { it.title })
+            val filtered = notes.search(NoteFilter(view = "users/u1/views/tasks"))
+            assertEquals(listOf(taskNote.id), filtered.map { it.note.id })
+        }
+    }
+
     private suspend fun withNotes(clock: () -> Long = System::currentTimeMillis, block: suspend (NoteRepository) -> Unit) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val database = "sync-${UUID.randomUUID()}.db"
@@ -434,12 +480,16 @@ class SyncEngineTest {
 private class FakeMemos : MemosApi {
     private val memos = linkedMapOf<String, MemoSnapshot>()
     private val files = linkedMapOf<String, Pair<NoteAttachment, ByteArray>>()
+    val spaces = mutableListOf<NoteSpace>()
+    val views = mutableListOf<NoteView>()
     var failAfterCreate = false
     var failAfterUpdate = false
     var hideFromList = false
     var listFailure: Exception? = null
     var deleteAttachmentFailure: Exception? = null
     var onCreate: (suspend () -> Unit)? = null
+    override suspend fun listSpaces(): List<NoteSpace> = spaces.toList()
+    override suspend fun listViews(): List<NoteView> = views.toList()
     override suspend fun list(): List<MemoSnapshot> {
         listFailure?.let { throw it }
         return if (hideFromList) emptyList() else memos.values.toList()

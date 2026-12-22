@@ -396,7 +396,7 @@ fun MediaLightboxDialog(
                             contentColor = Color.White
                         )
                     ) {
-                        Icon(painterResource(R.drawable.ic_close), contentDescription = "Close preview")
+                        Icon(painterResource(R.drawable.ic_close), contentDescription = "关闭预览")
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
@@ -467,7 +467,7 @@ fun EditorAttachmentStrip(
                             contentAlignment = Alignment.Center) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_close),
-                                contentDescription = "Remove ${attachment.filename}",
+                                contentDescription = "移除 ${attachment.filename}",
                                 modifier = Modifier.size(16.dp),
                                 tint = Color.White
                             )
@@ -513,7 +513,7 @@ fun EditorAttachmentStrip(
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_close),
-                                contentDescription = "Remove ${attachment.filename}",
+                                contentDescription = "移除 ${attachment.filename}",
                                 modifier = Modifier.size(14.dp),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )

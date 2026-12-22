@@ -1,6 +1,6 @@
 <resources>
-    <string name="widget_description">Recent notes, ready offline</string>
-    <string name="widget_add">Add note</string>
-    <string name="widget_empty">Your notes will appear here</string>
-    <string name="widget_empty_tag">No notes with this tag</string>
+    <string name="widget_description">最近笔记，离线随时查看</string>
+    <string name="widget_add">新建笔记</string>
+    <string name="widget_empty">你的笔记将显示在这里</string>
+    <string name="widget_empty_tag">该标签下暂无笔记</string>
 </resources>

@@ -3,6 +3,9 @@ package net.wastu.memoize.sync
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -23,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import net.wastu.memoize.data.NoteRepository
 import net.wastu.memoize.data.NoteAttachment
+import net.wastu.memoize.data.NoteSpace
 import java.io.File
 import net.wastu.memoize.ui.AppGraph
 import net.wastu.memoize.ui.ConnectionService
@@ -37,7 +41,7 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
     private val ready = CompletableDeferred<Unit>()
     private val activation = Mutex()
     private val settingsFlow = MutableStateFlow(ConnectionSettings())
-    private val statusFlow = MutableStateFlow(SyncStatus("Restoring account…", busy = true))
+    private val statusFlow = MutableStateFlow(SyncStatus("正在恢复账号…", busy = true))
     override val settings: StateFlow<ConnectionSettings> = settingsFlow
     override val status: StateFlow<SyncStatus> = statusFlow
     private var engine: SyncEngine? = null
@@ -67,15 +71,16 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
                         currentServerUri = java.net.URI.create(config.server)
                         activeApi = MemosClient(config.server, credentials.token, config.user, allowLoopbackForTests)
                         engine = SyncEngine(notes, requireNotNull(activeApi))
-                        statusFlow.value = SyncStatus("Saved on this device")
+                        statusFlow.value = SyncStatus("已保存在本设备", online = false)
                         registerBackgroundWork()
-                    } else statusFlow.value = SyncStatus("Reconnect in Settings to sync. Notes remain on this device.", needsAuthentication = true)
-                } else statusFlow.value = SyncStatus()
+                    } else statusFlow.value = SyncStatus("请在设置中重新连接以恢复同步，笔记仍安全保留在本设备。", needsAuthentication = true, online = false)
+                } else statusFlow.value = SyncStatus(online = false)
             } catch (_: Exception) {
-                statusFlow.value = SyncStatus("Account could not be restored. Reconnect in Settings; saved notes remain on this device.", needsAuthentication = true)
+                statusFlow.value = SyncStatus("未能恢复账号凭据，请在设置中重新连接；本地笔记仍安全保留。", needsAuthentication = true, online = false)
             } finally { ready.complete(Unit) }
             trigger()
         }
+        registerConnectivityObserver()
         graph.scope.launch {
             ready.await()
             graph.repository.collectLatest { notes ->
@@ -111,13 +116,13 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
     suspend fun downloadAttachment(repository: NoteRepository, attachment: NoteAttachment, destination: File) {
         ready.await()
         activation.withLock {
-            require(repository.account == graph.repository.value.account) { "This file belongs to a different account." }
-            val api = activeApi ?: error("Connect in Settings to download this file. Saved originals remain available offline.")
+            require(repository.account == graph.repository.value.account) { "该文件属于其他账号。" }
+            val api = activeApi ?: error("请先在设置中连接服务器后再下载文件，已缓存的原始文件可离线查看。")
             try { api.download(attachment, destination) }
             catch (error: MemosApiException) {
                 if (error.needsAuthentication) {
                     repository.setMetadata("authenticationPaused", "true")
-                    statusFlow.value = SyncStatus("Reconnect in Settings to download files. Notes remain on this device.", needsAuthentication = true)
+                    statusFlow.value = SyncStatus("请在设置中重新连接后再下载文件，本地笔记仍保留在本设备。", needsAuthentication = true)
                 }
                 throw error
             }
@@ -127,7 +132,7 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
     override suspend fun connect(server: String, token: String) {
         ready.await()
         activation.withLock {
-            statusFlow.value = SyncStatus("Connecting…", busy = true)
+            statusFlow.value = SyncStatus("正在连接…", busy = true)
             try {
                 val normalized = MemosClient.normalizedServer(server, allowLoopbackForTests).toASCIIString()
                 val user = MemosClient(normalized, token, allowLoopbackForTests = allowLoopbackForTests).authenticate()
@@ -147,13 +152,14 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
                 notes.setMetadata("retryAt", "")
                 notes.retry()
                 settingsFlow.value = ConnectionSettings(normalized, user.removePrefix("users/"), connected = true)
-                statusFlow.value = SyncStatus("Connected. Saved on this device")
+                statusFlow.value = SyncStatus("已连接，笔记已保存在本设备", online = true)
                 registerBackgroundWork()
                 trigger()
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
-                statusFlow.value = SyncStatus(error.message ?: "Connection failed. Saved notes remain on this device.",
-                    needsAuthentication = error is MemosApiException && error.needsAuthentication)
+                statusFlow.value = SyncStatus(error.message ?: "连接失败，本地笔记仍安全保留。",
+                    needsAuthentication = error is MemosApiException && error.needsAuthentication,
+                    online = false)
                 throw error
             }
         }
@@ -172,6 +178,36 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
         trigger(force = force)
         syncJob?.join()
         return true
+    }
+
+    override suspend fun refreshSpaces(): List<NoteSpace> {
+        ready.await()
+        return activation.withLock {
+            val api = activeApi ?: error("请先在设置中连接 Memos 服务器。")
+            val spaces = api.listSpaces()
+            graph.repository.value.replaceSpaces(spaces)
+            spaces
+        }
+    }
+
+    override suspend fun createSpace(title: String, description: String, icon: String): NoteSpace {
+        ready.await()
+        return activation.withLock {
+            val api = activeApi ?: error("请先在设置中连接 Memos 服务器。")
+            val created = api.createSpace(title, description, icon)
+            graph.repository.value.upsertSpace(created)
+            created
+        }
+    }
+
+    override suspend fun updateSpace(name: String, title: String, description: String, icon: String): NoteSpace {
+        ready.await()
+        return activation.withLock {
+            val api = activeApi ?: error("请先在设置中连接 Memos 服务器。")
+            val updated = api.updateSpace(name, title, description, icon)
+            graph.repository.value.upsertSpace(updated)
+            updated
+        }
     }
 
     suspend fun runBackground(): Boolean {
@@ -200,7 +236,7 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
     private suspend fun synchronize(active: SyncEngine, force: Boolean): Boolean = activation.withLock {
         if (active !== engine) return@withLock true
         val notes = graph.repository.value
-        statusFlow.value = SyncStatus("Syncing…", busy = true)
+        statusFlow.value = statusFlow.value.copy(message = "正在同步…", busy = true)
         var completed = true
         try {
             active.synchronizeOnce(force)
@@ -208,16 +244,16 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
             val paused = notes.metadata("authenticationPaused") == "true"
             val failures = notes.pending().count { it.error != null } + notes.attachmentCleanup().count { it.error != null }
             statusFlow.value = when {
-                paused -> SyncStatus("Reconnect in Settings to sync. Saved notes remain on this device.", needsAuthentication = true)
-                failures > 0 -> SyncStatus("$failures ${if (failures == 1) "item needs" else "items need"} attention. Saved on this device")
-                notes.pending().isNotEmpty() -> SyncStatus("Waiting to sync")
-                else -> SyncStatus("Up to date")
+                paused -> SyncStatus("请在设置中重新连接以恢复同步，本地笔记仍保留在本设备。", needsAuthentication = true, online = false)
+                failures > 0 -> SyncStatus("有 $failures 项内容需要注意，数据已保存在本设备", online = true)
+                notes.pending().isNotEmpty() -> SyncStatus("等待同步", online = true)
+                else -> SyncStatus("已是最新", online = true)
             }
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) {
             val auth = error is MemosApiException && error.needsAuthentication
-            statusFlow.value = SyncStatus(if (auth) "Reconnect in Settings to sync. Saved notes remain on this device."
-                else error.message ?: "Offline. Notes are saved on this device.", needsAuthentication = auth)
+            statusFlow.value = SyncStatus(if (auth) "请在设置中重新连接以恢复同步，本地笔记仍保留在本设备。"
+                else error.message ?: "当前处于离线状态，笔记已安全保存在本设备。", needsAuthentication = auth, online = false)
             completed = auth || (error is MemosApiException && !error.retryable)
         }
         val wake = active.nextWake()
@@ -244,6 +280,29 @@ class MemoizeConnectionService(private val graph: AppGraph, private val allowLoo
     }
 
     private fun connectivity(): Constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+
+    private fun registerConnectivityObserver() {
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    graph.scope.launch {
+                        ready.await()
+                        if (engine != null) trigger()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    val active = cm.activeNetwork
+                    val caps = active?.let { cm.getNetworkCapabilities(it) }
+                    val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                    if (!hasInternet) {
+                        statusFlow.value = statusFlow.value.copy(online = false)
+                    }
+                }
+            })
+        }
+    }
 
     companion object {
         private const val PERIODIC_WORK = "memoize-periodic-sync"

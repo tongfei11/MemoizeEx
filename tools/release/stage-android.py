@@ -12,10 +12,11 @@ code = int(os.environ["VERSION_CODE"])
 source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 out = Path("android/build/release")
 out.mkdir(parents=True, exist_ok=True)
-apk = out / f"Memoize-{version}.apk"
+apk = out / f"MemoizeEx-{version}.apk"
 shutil.copy2("android/app/build/outputs/apk/release/app-release.apk", apk)
 digest = hashlib.sha256(apk.read_bytes()).hexdigest()
-metadata = {"schema": 1, "repository": "bgwastu/memoize", "platform": "android",
+repo = os.environ.get("GITHUB_REPOSITORY", "tongfei11/MemoizeEx")
+metadata = {"schema": 1, "repository": repo, "platform": "android",
             "tag": f"v{version}", "version_name": version, "version_code": code,
             "source_sha": source, "assets": {apk.name: digest},
             "signing_certificate_sha256": os.environ["MEMOIZE_ANDROID_CERTIFICATE_SHA256"]}

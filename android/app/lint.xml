@@ -7,4 +7,7 @@
     <issue id="AndroidGradlePluginVersion">
         <ignore path="**/gradle-wrapper.properties" />
     </issue>
+    <!-- Keep pinned dependency versions deterministic when warningsAsErrors=true. -->
+    <issue id="NewerVersionAvailable" severity="ignore" />
+    <issue id="GradleDependency" severity="ignore" />
 </lint>

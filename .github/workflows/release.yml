@@ -4,7 +4,6 @@ on:
     branches: [main]
     paths:
       - 'android/**'
-      - 'macos/**'
       - 'shared/assets/**'
       - 'tools/release/**'
       - '.github/workflows/release.yml'
@@ -23,14 +22,13 @@ jobs:
       android: ${{ steps.platforms.outputs.android }}
       version-name: ${{ steps.version.outputs.name }}
       version-code: ${{ steps.version.outputs.code }}
-      macos: ${{ steps.platforms.outputs.macos }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: platforms
-        name: Detect changes that affect app releases
+        name: Detect changes that affect Android releases
         env:
           BEFORE: ${{ github.event.before }}
         run: |
@@ -43,16 +41,16 @@ jobs:
           exists = subprocess.run(["git", "cat-file", "-e", before + "^{commit}"], stderr=subprocess.DEVNULL).returncode == 0
           command = ["git", "diff", "--no-renames", "--name-only", "-z", before, head] if exists else ["git", "ls-tree", "-r", "--name-only", "-z", head]
           paths = subprocess.check_output(command).decode().split("\0")
-          ignored = ("android/app/src/test/", "android/app/src/androidTest/", "android/app/schemas/", "android/docs/", "macos/Tests/", "macos/docs/")
-          tooling = {"android/.gitignore", "android/README.md", "macos/.gitignore", "macos/README.md", "macos/Scripts/test.sh", "macos/Scripts/export-tag-fixtures.go", "macos/Scripts/update-tag-data.py"}
+          ignored = ("android/app/src/test/", "android/app/src/androidTest/", "android/app/schemas/", "android/docs/")
+          tooling = {"android/.gitignore", "android/README.md"}
           paths = [path for path in paths if path and not path.startswith(ignored) and path not in tooling]
-          shared = any(path in {".release-offset", "LICENSE"} for path in paths)
-          macos = shared or any(path.startswith("macos/") for path in paths)
-          release_workflow_changed = ".github/workflows/release.yml" in paths
-          # Every public release needs a matching APK for GitHub-based Android updaters.
-          android = macos or release_workflow_changed or any(path.startswith(("android/", "tools/release/", "shared/assets/")) for path in paths)
+          android = any(
+              path in {".release-offset", "LICENSE", ".github/workflows/release.yml"}
+              or path.startswith(("android/", "tools/release/", "shared/assets/"))
+              for path in paths
+          )
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-              output.write(f"android={str(android).lower()}\nmacos={str(macos).lower()}\n")
+              output.write(f"android={str(android).lower()}\n")
           PY
       - id: version
         run: |
@@ -107,42 +105,9 @@ jobs:
       - name: Remove temporary key
         if: always()
         run: rm -f "$RUNNER_TEMP/memoize-production-signing.keystore"
-  macos:
-    needs: changes
-    if: needs.changes.outputs.macos == 'true'
-    runs-on: macos-26
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Load stable Mac signing identity
-        env:
-          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
-          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-        run: python3 macos/Scripts/mac-signing.py setup
-      - name: Build and sign update package
-        env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-          VERSION_NAME: ${{ needs.changes.outputs.version-name }}
-        run: |
-          test -n "$SPARKLE_PRIVATE_KEY"
-          test -n "$MACOS_SIGNING_IDENTITY"
-          macos/Scripts/release.sh "$VERSION_NAME"
-      - name: Upload Mac release assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: macos-release
-          path: macos/build/release/
-          if-no-files-found: error
-      - name: Remove temporary Mac signing keychain
-        if: always() && env.MACOS_SIGNING_DIRECTORY != ''
-        run: python3 macos/Scripts/mac-signing.py cleanup
   publish:
-    needs: [changes, android, macos]
-    if: ${{ !cancelled() && needs.android.result == 'success' && (needs.macos.result == 'success' || needs.macos.result == 'skipped') }}
+    needs: [changes, android]
+    if: ${{ !cancelled() && needs.android.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -153,14 +118,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          BUILD_MACOS: ${{ needs.changes.outputs.macos }}
           VERSION_NAME: ${{ needs.changes.outputs.version-name }}
         run: |
           tag="v$VERSION_NAME"
           apk="release-assets/MemoizeEx-$VERSION_NAME.apk"
           manifest="release-assets/release.json"
           sums="release-assets/SHA256SUMS"
-          feed="release-assets/appcast.xml"
           test -s "$apk" && test -s "$manifest" && test -s "$sums" || exit 1
 
           publish() {
@@ -178,19 +141,4 @@ jobs:
             fi
           }
 
-          previous=$(gh release view --json tagName,assets)
-          previous_tag=$(jq -r .tagName <<< "$previous")
-          if [[ "$BUILD_MACOS" == true ]]; then
-            test -s "release-assets/Memoize-$VERSION_NAME.zip"
-          else
-            gh release download "$previous_tag" --pattern appcast.xml --pattern "Memoize-*.zip" --dir release-assets
-          fi
-          test -s "$feed"
-
-          # Upgrade installations that only recognize the former Android channel.
-          if jq -e '.assets | all(.name != "release.json")' <<< "$previous" >/dev/null; then
-            legacy_tag="android/$tag"
-            jq --arg tag "$legacy_tag" '.tag = $tag' "$manifest" > "$RUNNER_TEMP/release.json"
-            publish "$legacy_tag" false "$apk" "$RUNNER_TEMP/release.json" "$sums"
-          fi
           publish "$tag" true release-assets/*

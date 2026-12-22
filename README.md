@@ -1,69 +1,89 @@
-<p align="center"><img src="assets/icon.png" alt="Memoize icon" width="96" height="96"></p>
+<p align="center"><img src="assets/icon.png" alt="MemoizeEx icon" width="96" height="96"></p>
 
-<h1 align="center">Memoize</h1>
+<h1 align="center">MemoizeEx</h1>
 
-A small, native Mac and Android client for [Memos](https://github.com/usememos/memos).
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-- Floating Markdown editor with syntax colors, file attachments, and smart lists
-- Instant keyboard navigation, local search, and tag filtering
-- Offline notes with automatic saves and background sync
+An Android-focused, extended [Memos](https://github.com/usememos/memos) client based on [bgwastu/memoize](https://github.com/bgwastu/memoize).
 
-**macOS**
+## Features
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/screenshot.png">
-  <img src="assets/screenshot.png" alt="Memoize on macOS: searchable notes beside the floating Markdown editor, with window controls and the editor toolbar">
-</picture>
+- **Native Markdown editor** with syntax highlighting, formatting toolbar, smart list continuation, task checkboxes, and top-bar **Undo / Redo**
+- **Markdown preview-style links**: hides raw syntax and URLs (`[Title](url)` displays as `Title`, `<url>` hides angle brackets), automatically fetches titles for bare URLs, and taps open a menu to edit, refresh title, or open in browser
+- **Spaces & Views** for Memos 26.10+: create/edit Spaces with icons, filter notes by Space, unassigned, or saved server Views
+- **Attachments, images & locations**: media grid, full-screen lightbox viewer, location picker, durable offline originals, and safe handling when Memos processes uploaded images
+- **Visibility & sharing**: switch between Private, Protected, Space, and Public links with one-tap copy/share
+- **Offline-first sync**: automatic local saves, background sync, local full-text search, hierarchical tag filtering, pinning, archiving, and version recovery
+- **System integration**: Android home-screen widget, receiving text/media via system Share sheet, and Chinese UI localization
+- **Flexible server support**: works with Memos 0.31 (`/api/v1`) and 26.10+ (`/api`) over both HTTPS and local HTTP
 
-**Android**
+## Screenshots
+
+### English (current baseline)
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-android-notes-dark.png">
-    <img src="assets/screenshot-android-notes.png" alt="Memoize on Android: everyday notes about weekend plans, books, dinner ideas, packing, and groceries" width="320">
+    <img src="assets/screenshot-android-notes.png" alt="MemoizeEx notes list (English)" width="280">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-android-editor-dark.png">
-    <img src="assets/screenshot-android-editor.png" alt="Memoize on Android: the Weekend plans note in the native Markdown editor" width="320">
+    <img src="assets/screenshot-android-editor.png" alt="MemoizeEx Markdown editor (English)" width="280">
+  </picture>
+</p>
+
+### 简体中文
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-android-notes-zh-dark.png">
+    <img src="assets/screenshot-android-notes-zh.png" alt="MemoizeEx notes list (Chinese)" width="280">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-android-editor-zh-dark.png">
+    <img src="assets/screenshot-android-editor-zh.png" alt="MemoizeEx Markdown editor (Chinese)" width="280">
   </picture>
 </p>
 
 ## Install
 
-Download from [GitHub Releases](https://github.com/bgwastu/memoize/releases).
+Download the APK from [GitHub Releases](https://github.com/tongfei11/MemoizeEx/releases).
 
-- **Mac:** macOS 26+, Apple silicon. Unzip and move Memoize.app to Applications.
-- **Android:** Android 16+. Install the APK; a notes-list widget is included.
+- **Requirements:** Android 13+ (API 33+)
+- **Widget:** Includes a home-screen notes-list widget
+- **Setup:** Open Settings and enter your Memos server URL (HTTPS or LAN HTTP) and access token
 
-Enter your Memos URL and access token in Settings. Works with Memos 0.31 and 26.10+ (tested with 0.31.0 and 26.11.0).
+## Hardware Keyboard Shortcuts
 
-If macOS blocks the first launch, choose **System Settings → Privacy & Security → Open Anyway**.
-
-## Shortcuts
+When using a hardware keyboard on Android, line shortcuts map Ctrl to common editor actions:
 
 | Shortcut | Action |
 | --- | --- |
-| ⌥⌘X | Show or hide Memoize; configurable |
-| ⌥⌘L | Show or hide the notes list; configurable |
-| ⌘N | New note |
-| ⌥⌘← / ⌥⌘→ | Older / newer note; past newest opens a blank draft |
-| ⌘] / ⌘[ | Indent / outdent |
-| ⌥↑ / ⌥↓, ⇧⌥↑ / ⇧⌥↓ | Move / copy line up or down |
-| ⇧⌘K, ⌘L | Delete / select line |
-| ⌘↩ / ⇧⌘↩ | Insert line below / above |
-| ⌘F / ⇧⌘F | Find in note / search all notes |
-| ⌘` | Switch between notes list and editor |
-| ⌘0 | Toggle the notes list |
-| Return | Continue a Markdown list |
-| Tab / ⇧Tab | Indent / outdent selected lines; nest / outdent a list at the caret |
-
-On Android hardware keyboards, the line shortcuts use Ctrl for ⌘ and Alt for ⌥.
-
-On Android, select text and use the indent/outdent buttons to shift its lines.
+| Ctrl+Z / Ctrl+Shift+Z (Ctrl+Y) | Undo / Redo |
+| Ctrl+] / Ctrl+[ | Indent / outdent |
+| Alt+↑ / Alt+↓ | Move line up / down |
+| Shift+Alt+↑ / Shift+Alt+↓ | Copy line up / down |
+| Shift+Ctrl+K / Ctrl+L | Delete / select line |
+| Ctrl+Enter / Shift+Ctrl+Enter | Insert line below / above |
+| Tab / Shift+Tab | Indent / outdent selection or nest list at caret |
+| Enter | Continue a Markdown list |
 
 ## Development
 
-Mac requires Xcode 26+. Build with `macos/Scripts/build.sh debug`.
+Requirements: JDK 21 and Android SDK (compileSdk 37.1, build-tools 37.0.0).
 
-Android: `android/gradlew -p android assembleDebug`.
+```bash
+android/gradlew -p android assembleDebug
+```
+
+Run unit tests:
+
+```bash
+android/gradlew -p android testDebugUnitTest
+```
+
+## License
+
+MIT — based on [bgwastu/memoize](https://github.com/bgwastu/memoize). See [LICENSE](LICENSE).

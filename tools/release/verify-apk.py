@@ -26,8 +26,8 @@ def verify(apk, name, code, certificate, application_id='net.wastu.memoize'):
     if not package or package.groups() != (application_id, str(code), name):
         raise ValueError('APK application identity or version differs from source metadata')
     minimum_sdk = re.search(r"^(?:minSdkVersion|sdkVersion):'(\d+)'$", badging, re.MULTILINE)
-    if not minimum_sdk or minimum_sdk.group(1) != '36':
-        raise ValueError('APK minimum SDK must remain Android 16 / API 36')
+    if not minimum_sdk or minimum_sdk.group(1) != '33':
+        raise ValueError('APK minimum SDK must remain Android 13 / API 33')
     if "application-debuggable" in badging:
         raise ValueError('Release APK is debuggable')
     with zipfile.ZipFile(apk) as archive:

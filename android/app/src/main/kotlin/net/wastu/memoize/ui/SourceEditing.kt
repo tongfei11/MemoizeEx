@@ -37,7 +37,7 @@ private val thematicBreak = Regex("^[ \\t]{0,3}(?:\\*(?:[ \\t]*\\*){2,}|-(?:[ \\
 private val markdownLink = Regex("\\[([^\\]\\n]+)\\]\\(([^)\\s\\n]+)\\)")
 private val autolink = Regex("<((?:https?://|mailto:)[^>\\s\\n]+)>")
 private val writtenUrl = Regex("(?:https?://|www\\.)[\\p{L}\\p{N}_.-]+[^<\\x09-\\x0d\\p{Z}]*")
-private val trailingUrlPunctuation = charArrayOf('.', ',', '?', '!', ';', ':', '"', '\'')
+private val trailingUrlPunctuation = charArrayOf('.', ',', '?', '!', ';', ':', '"', '\'', '。', '，', '？', '！', '；', '：', '、', '”', '’', '）', '】', '》')
 
 internal fun resolveLinkUrl(linkText: String): String {
     val trimmed = linkText.trim()
@@ -105,9 +105,9 @@ internal fun findBareLinks(source: String): List<LinkHit> {
         codeMatches.none { m.range.first >= it.range.first && m.range.last <= it.range.last }
     }.toList()
     val bareUrls = matchWrittenUrls(source).filter { u ->
-        codeMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 } &&
-        markdownMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 } &&
-        autolinkMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 }
+        codeMatches.none { u.start >= it.range.first && u.start <= it.range.last } &&
+        markdownMatches.none { u.start >= it.range.first && u.start <= it.range.last } &&
+        autolinkMatches.none { u.start >= it.range.first && u.start <= it.range.last }
     }
     val hits = ArrayList<LinkHit>(autolinkMatches.size + bareUrls.size)
     for (m in autolinkMatches) {
@@ -226,9 +226,9 @@ internal fun windowStyles(input: CharSequence, query: String, anchor: Int, visib
         codeMatches.none { m.range.first >= it.range.first && m.range.last <= it.range.last }
     }.toList()
     val bareUrlMatches = matchWrittenUrls(source).filter { u ->
-        codeMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 } &&
-        markdownLinkMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 } &&
-        autolinkMatches.none { u.start >= it.range.first && u.end <= it.range.last + 1 }
+        codeMatches.none { u.start >= it.range.first && u.start <= it.range.last } &&
+        markdownLinkMatches.none { u.start >= it.range.first && u.start <= it.range.last } &&
+        autolinkMatches.none { u.start >= it.range.first && u.start <= it.range.last }
     }
     for ((expression, style) in listOf(heading to SourceStyle.HEADING, bold to SourceStyle.BOLD, italic to SourceStyle.ITALIC, code to SourceStyle.CODE, tag to SourceStyle.TAG)) {
         val matches = when (style) {
